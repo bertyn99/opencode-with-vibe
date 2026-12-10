@@ -6,6 +6,10 @@ export type JsonObject = Record<string, unknown>
 export type ContentBlock =
   | { type: "text"; text: string }
   | { type: "image"; data: string; mimeType: string }
+  /** Inlined file content (vibe-acp 3.2.2 `prompt_capabilities.embedded_context`): UTF-8 text or a base64 blob. */
+  | { type: "resource"; resource: { uri: string; mimeType?: string; text: string } | { uri: string; mimeType?: string; blob: string } }
+  /** A file reference vibe resolves itself (URL). */
+  | { type: "resource_link"; uri: string; name: string; mimeType?: string }
 
 export type StopReason = "end_turn" | "max_tokens" | "max_turn_requests" | "refusal" | "cancelled" | (string & {})
 
@@ -39,7 +43,7 @@ export interface ConfigOption {
   name?: string
   category?: string
   currentValue?: string
-  options?: { value: string; name?: string }[]
+  options?: { value: string; name?: string; description?: string; _meta?: { thinking_levels?: string[] } }[]
 }
 
 /** What `session/new` answers. Vibe also adds `_meta.workspace_trust`, which this plugin does not read. */
@@ -48,6 +52,24 @@ export interface SessionSetup {
   modes?: { currentModeId?: string; availableModes?: { id: string; name?: string }[] }
   configOptions?: ConfigOption[]
 }
+
+/** HTTP MCP server handed to `session/new` / `session/resume` (ACP `Mcp.HttpConfig`; vibe-acp 3.2+). */
+export interface AcpHttpMcpServer {
+  type: "http"
+  name: string
+  url: string
+  headers: { name: string; value: string }[]
+}
+
+/** Local stdio MCP server handed to `session/new` / `session/resume` (ACP `Mcp.StdioConfig`; vibe-acp 3.2+). */
+export interface AcpStdioMcpServer {
+  name: string
+  command: string
+  args: string[]
+  env: { name: string; value: string }[]
+}
+
+export type AcpMcpServer = AcpHttpMcpServer | AcpStdioMcpServer
 
 export type ToolStatus = "pending" | "in_progress" | "completed" | "failed" | (string & {})
 
@@ -99,12 +121,18 @@ export interface UsageUpdate {
   size?: number
 }
 
+/** vibe-acp 3.2.2 pushes this when org config or the model catalog changes. */
+export interface ConfigOptionUpdate {
+  sessionUpdate: "config_option_update"
+  configOptions?: ConfigOption[]
+}
+
 /** Any other `session/update` (commands, session info, mode...). Ignored by this plugin. */
 export interface OtherUpdate {
   sessionUpdate: string
 }
 
-export type SessionUpdate = ToolCallUpdate | TextChunkUpdate | UsageUpdate | OtherUpdate
+export type SessionUpdate = ToolCallUpdate | TextChunkUpdate | UsageUpdate | ConfigOptionUpdate | OtherUpdate
 
 export interface PermissionOption {
   optionId: string
@@ -130,3 +158,25 @@ export class AcpRpcError extends Error {
     this.name = "AcpRpcError"
   }
 }
+
+/** vibe-acp 3.2.1+ answers a refused API key or sign-in during a prompt with `auth_required` (-32000). */
+export const AUTH_REQUIRED_CODE = -32000
+/** vibe-acp 3.2.1+ answers "the sign-in cannot be checked right now" with this retryable code (-31009). */
+export const AUTH_CHECK_RETRYABLE_CODE = -31009
+
+/** vibe-acp 3.2.2 structured error codes (agent-side; `data` may carry details such as `reason` / `resetAt`). */
+export const RATE_LIMITED_CODE = -31001
+export const CONFIGURATION_ERROR_CODE = -31002
+export const CONVERSATION_LIMIT_CODE = -31003
+export const CONTEXT_TOO_LONG_CODE = -31004
+export const REFUSAL_CODE = -31005
+export const COMPACTION_FAILED_CODE = -31006
+export const INVALID_IMAGE_ATTACHMENT_CODE = -31007
+export const IMAGES_NOT_SUPPORTED_CODE = -31008
+export const TURN_ALREADY_RUNNING_CODE = -31010
+export const SESSION_OPEN_ELSEWHERE_CODE = -31011
+export const MODEL_REQUIRES_UPGRADE_CODE = -31012
+export const SESSION_ENDED_CODE = -31013
+
+/** Plugin version reported to vibe-acp as `clientInfo.version`; kept in sync with package.json. */
+export const PLUGIN_VERSION = "0.1.0"

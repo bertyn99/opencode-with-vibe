@@ -7,9 +7,25 @@ import type {
   LanguageModelV3StreamResult,
   SharedV3Warning,
 } from "@ai-sdk/provider"
-import { AcpRpcError } from "./acp/types"
+import {
+  AcpRpcError,
+  AUTH_CHECK_RETRYABLE_CODE,
+  AUTH_REQUIRED_CODE,
+  COMPACTION_FAILED_CODE,
+  CONFIGURATION_ERROR_CODE,
+  CONTEXT_TOO_LONG_CODE,
+  CONVERSATION_LIMIT_CODE,
+  IMAGES_NOT_SUPPORTED_CODE,
+  INVALID_IMAGE_ATTACHMENT_CODE,
+  MODEL_REQUIRES_UPGRADE_CODE,
+  RATE_LIMITED_CODE,
+  REFUSAL_CODE,
+  SESSION_OPEN_ELSEWHERE_CODE,
+  TURN_ALREADY_RUNNING_CODE,
+} from "./acp/types"
 import { finishPart, UpdateConverter } from "./convert"
 import { PROVIDER_ID as CATALOG_PROVIDER_ID, requestedLevel, THOUGHT_LEVEL_KEY, type CatalogModel } from "./models"
+import { userContent } from "./sync/render"
 import type { RunOutcome, RunRequest } from "./sessions"
 
 export const PROVIDER_ID = CATALOG_PROVIDER_ID
@@ -141,11 +157,16 @@ export class VibeLanguageModel implements LanguageModelV3 {
           warnings.push({
             type: "unsupported",
             feature: "tools",
-            details: "Vibe runs its own tools; OpenCode's tools, MCP servers and agents are not offered to it.",
+            details: "Vibe runs its own tools; OpenCode's tools and agents are not offered to it (configured MCP servers are passed through).",
           })
         }
         const thinking = resolveLevel(this.modelId, options.providerOptions, this.dependencies.model)
         if (thinking.warning) warnings.push(thinking.warning)
+        // Attachment problems are computable upfront, so they reach the stream in `stream-start` warnings
+        // instead of being dropped with the run outcome.
+        for (const details of userContent(options.prompt).warnings) {
+          warnings.push({ type: "unsupported", feature: "attachment", details })
+        }
         emit([{ type: "stream-start", warnings }, { type: "response-metadata", modelId: this.modelId }])
 
         // `Promise.resolve().then` so that a dependency that throws instead of rejecting still ends the stream cleanly.
@@ -195,6 +216,44 @@ export class VibeLanguageModel implements LanguageModelV3 {
 /** Short, actionable messages for the failures users actually hit. */
 export function friendlyError(error: unknown): Error {
   const message = error instanceof Error ? error.message : String(error)
+  if (error instanceof AcpRpcError && error.code === AUTH_REQUIRED_CODE) {
+    return new Error(`vibe refused the sign-in or API key: run \`vibe\` once in a terminal to sign in again. (${message})`)
+  }
+  if (error instanceof AcpRpcError && error.code === AUTH_CHECK_RETRYABLE_CODE) {
+    return new Error(`vibe could not verify your sign-in right now; the request can be retried. (${message})`)
+  }
+  if (error instanceof AcpRpcError) {
+    const data = (error.data ?? {}) as Record<string, unknown>
+    const resetAt = data.resetAt
+    const reset = resetAt ? ` (resets ${new Date(resetAt as string | number).toISOString()})` : ""
+    switch (error.code) {
+      case RATE_LIMITED_CODE:
+        return new Error(
+          data.reason === "usage_limit"
+            ? `vibe usage limit reached${reset}; pick another model or wait for the reset.`
+            : `vibe rate limit hit${reset}; try again shortly. (${message})`,
+        )
+      case CONTEXT_TOO_LONG_CODE:
+        return new Error(`vibe's context window is full; start a new session or compact the conversation. (${message})`)
+      case MODEL_REQUIRES_UPGRADE_CODE:
+        return new Error(`this model needs a plan upgrade; pick another vibe model. (${message})`)
+      case SESSION_OPEN_ELSEWHERE_CODE:
+        return new Error(`this vibe session is already open in another editor. (${message})`)
+      case TURN_ALREADY_RUNNING_CODE:
+        return new Error(`vibe is still running a turn in this session; the prompt was not sent. (${message})`)
+      case IMAGES_NOT_SUPPORTED_CODE:
+        return new Error(`the selected vibe model cannot read images; remove the image attachments. (${message})`)
+      case INVALID_IMAGE_ATTACHMENT_CODE:
+        return new Error(`vibe rejected an image attachment. (${message})`)
+      case REFUSAL_CODE:
+        return new Error(`vibe refused the request. (${message})`)
+      case COMPACTION_FAILED_CODE:
+        return new Error(`vibe could not compact the conversation. (${message})`)
+      case CONFIGURATION_ERROR_CODE:
+      case CONVERSATION_LIMIT_CODE:
+        return new Error(message)
+    }
+  }
   if (error instanceof AcpRpcError && /auth|log ?in|sign ?in|credential|unauthenticated|token|expired/i.test(message)) {
     return new Error(`vibe is not signed in: run \`vibe\` once in a terminal to sign in. (${message})`)
   }

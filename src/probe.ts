@@ -3,7 +3,9 @@ import type { ConfigOption, SessionSetup } from "./acp/types"
 import { MODEL_CONFIG_ID, MODE_CONFIG_ID, THINKING_CONFIG_ID, type CatalogModel, type Thinking } from "./models"
 
 export const findOption = (options: ConfigOption[] | undefined, id: string) =>
-  options?.find((option) => option.id === id || option.category === id)
+  options?.find(
+    (option) => option.id === id || option.category === id || (id === THINKING_CONFIG_ID && option.category === "thought_level"),
+  )
 
 /** The thinking levels in a `configOptions` list, if the current model has any. */
 export function thinkingOf(options: ConfigOption[] | undefined): Thinking | undefined {
@@ -34,6 +36,21 @@ export async function probeCatalog(
   try {
     const modelOption = findOption(setup.configOptions, MODEL_CONFIG_ID)
     if (!modelOption?.options?.length) return undefined
+    // Fast path (vibe-acp 3.2.2): every model option carries `_meta.thinking_levels`, so no per-model
+    // `session/set_config_option` switching is needed. The active model's default level still comes from
+    // the thinking option's `currentValue`; other models default to the last advertised level.
+    if (modelOption.options.every((option) => option._meta?.thinking_levels?.length)) {
+      const active = thinkingOf(setup.configOptions)
+      return modelOption.options.map((option) => {
+        const levels = option._meta!.thinking_levels!
+        const isActive = option.value === modelOption.currentValue
+        return {
+          id: option.value,
+          name: option.name || option.value,
+          thinking: { levels: [...levels], default: isActive && active ? active.default : levels[levels.length - 1]! },
+        }
+      })
+    }
     const models: CatalogModel[] = []
     for (const option of modelOption.options) {
       const base: CatalogModel = { id: option.value, name: option.name || option.value }

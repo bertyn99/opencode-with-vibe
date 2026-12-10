@@ -84,6 +84,7 @@ export function memoryStore() {
     data,
     get: async (key: string) => data.get(key),
     set: async (key: string, value: SessionRecord) => void data.set(key, structuredClone(value)),
+    remove: async (key: string) => void data.delete(key),
   }
 }
 

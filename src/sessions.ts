@@ -3,7 +3,10 @@ import type { AcpClient } from "./acp/client"
 import { contentText } from "./acp/content"
 import {
   AcpRpcError,
+  SESSION_ENDED_CODE,
+  type AcpMcpServer,
   type ConfigOption,
+  type ConfigOptionUpdate,
   type ContentBlock,
   type PromptResult,
   type SessionSetup,
@@ -20,6 +23,7 @@ import { catchUpContent, flattenContent, userContent, type Rendered } from "./sy
 export interface SessionStore {
   get(key: string): Promise<unknown>
   set(key: string, value: SessionRecord): Promise<void>
+  remove(key: string): Promise<void>
 }
 
 export interface RunRequest {
@@ -51,6 +55,10 @@ export interface RunOutcome {
 
 export interface SessionsOptions {
   cwd: string
+  /** HTTP MCP servers passed to vibe-acp on `session/new` and `session/resume` (vibe-acp 3.2+ accepts them). */
+  mcpServers?: AcpMcpServer[]
+  /** Default Vibe session mode applied on new and resumed conversations (ask | accept-edits | smart-approve | auto-approve). */
+  mode?: string
   /** Close a Vibe conversation after this long without use. It is resumed from disk on demand. 0 disables. */
   idleMs?: number
   debug?: (message: string, data?: unknown) => void
@@ -105,6 +113,70 @@ export class VibeSessions {
     this.live.clear()
   }
 
+  /**
+   * Forgets a deleted chat session: drops the stored mapping and deletes the Vibe-side conversation via
+   * ACP `session/delete` (vibe-acp 3.2.1+). Best-effort — a dead vibe process must not break the delete.
+   */
+  async forget(sessionID: string): Promise<void> {
+    const record = await this.load(sessionID)
+    this.live.delete(sessionID)
+    await this.store.remove(STORAGE_PREFIX + sessionID)
+    if (record) await this.client.deleteSession(record.acpSessionId).catch(() => {})
+  }
+
+  /** The OpenCode session a live Vibe conversation belongs to (for interactive permission prompts). */
+  opencodeSessionFor(acpSessionId: string): string | undefined {
+    for (const [id, live] of this.live) if (live.acpSessionId === acpSessionId) return id
+    return undefined
+  }
+
+  /** The stored record of an OpenCode session, if any. */
+  async recordOf(sessionID: string): Promise<SessionRecord | undefined> {
+    return this.load(sessionID)
+  }
+
+  /**
+   * Native fork: ACP `session/fork` of the parent's conversation, with a new record for the child copying the
+   * parent's history (best-effort — when it fails or the history later diverges, `decide()` replays fresh).
+   */
+  async fork(childID: string, parentID: string): Promise<void> {
+    const parent = await this.load(parentID)
+    if (!parent) return
+    const result = await this.client
+      .request<{ sessionId?: string }>("session/fork", {
+        sessionId: parent.acpSessionId,
+        cwd: this.options.cwd,
+        mcpServers: this.options.mcpServers ?? [],
+      })
+      .catch(() => undefined)
+    if (!result?.sessionId) return
+    await this.save(childID, {
+      v: 1,
+      acpSessionId: result.sessionId,
+      model: parent.model,
+      cwd: this.options.cwd,
+      history: [...parent.history],
+    })
+    this.live.set(childID, { acpSessionId: result.sessionId, generation: this.client.generation, model: parent.model })
+  }
+
+  /** Pushes an OpenCode session title to Vibe's session list (best-effort `_session/set_title`). */
+  async rename(sessionID: string, title: string): Promise<void> {
+    const record = await this.load(sessionID)
+    if (!record) return
+    await this.client.request("_session/set_title", { sessionId: record.acpSessionId, title }).catch(() => {})
+  }
+
+  /** Sets the Vibe session mode of an OpenCode session; returns the applied mode, or undefined when it has no conversation. */
+  async setMode(sessionID: string, mode: string): Promise<string | undefined> {
+    const live = this.live.get(sessionID)
+    const acpSessionId = live?.acpSessionId ?? (await this.load(sessionID))?.acpSessionId
+    if (!acpSessionId) return undefined
+    await this.setConfig({ acpSessionId }, MODE_CONFIG_ID, mode)
+    if (live) live.mode = mode
+    return mode
+  }
+
   private async primary(sessionID: string, request: RunRequest): Promise<RunOutcome> {
     const groups = fingerprint(request.prompt)
     const record = await this.load(sessionID)
@@ -145,6 +217,9 @@ export class VibeSessions {
     const tools = new Map<string, ToolIdentity>()
     const onUpdate = (update: SessionUpdate) => {
       engaged = true
+      // vibe-acp 3.2.2 pushes config_option_update when org config or the catalog changes: keep the live
+      // model/level/mode in sync so the next turn does not fight the update with stale set_config_option calls.
+      if (update.sessionUpdate === "config_option_update") this.syncLive(live, (update as ConfigOptionUpdate).configOptions)
       if (update.sessionUpdate === "agent_message_chunk") text += contentText((update as { content?: unknown }).content)
       if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
         const call = update as ToolCallUpdate
@@ -224,7 +299,7 @@ export class VibeSessions {
   }
 
   private async create(primary: boolean): Promise<Live> {
-    const setup = await this.client.request<SessionSetup>("session/new", { cwd: this.options.cwd, mcpServers: [] })
+    const setup = await this.client.request<SessionSetup>("session/new", { cwd: this.options.cwd, mcpServers: this.options.mcpServers ?? [] })
     // Never let catalog bookkeeping break a request, and skip helper sessions.
     if (primary) {
       try {
@@ -233,7 +308,7 @@ export class VibeSessions {
         this.options.debug?.("onChatSession failed", String(error))
       }
     }
-    return {
+    const live: Live = {
       acpSessionId: setup.sessionId,
       generation: this.client.generation,
       // What a new conversation starts with, so an unchanged choice costs no round trip.
@@ -241,26 +316,53 @@ export class VibeSessions {
       level: thinkingOf(setup.configOptions)?.default,
       mode: modeOf(setup.configOptions) ?? setup.modes?.currentModeId,
     }
+    if (primary && this.options.mode && live.mode !== this.options.mode) {
+      try {
+        await this.setConfig(live, MODE_CONFIG_ID, this.options.mode)
+        live.mode = this.options.mode
+      } catch (error) {
+        this.options.debug?.("mode option not applied", String(error))
+      }
+    }
+    return live
   }
 
   /**
    * After a restart (or idle close) the conversation still lives on disk in Vibe; resume it.
-   * Vibe answers `-32602 Session not found` for an id it no longer has, so no listing has to be searched;
-   * any other failure throws a retryable error and changes nothing.
+   * Vibe answers `-32602 Session not found` (or `-31013` Session ended since 3.2.2) for an id it no longer has,
+   * so no listing has to be searched; any other failure throws a retryable error and changes nothing.
    */
   private async reattach(sessionID: string, record: SessionRecord): Promise<"ok" | "missing"> {
+    let setup: Partial<SessionSetup> | undefined
     try {
-      // Vibe answers `{}` (no setup): model, level and mode are unknown until the next turn applies them.
-      await this.client.request("session/resume", { sessionId: record.acpSessionId, cwd: this.options.cwd, mcpServers: [] })
+      // vibe-acp 3.2.2 answers with the resumed modes/configOptions; older builds answer `{}`.
+      setup = await this.client.request<Partial<SessionSetup>>("session/resume", {
+        sessionId: record.acpSessionId,
+        cwd: this.options.cwd,
+        mcpServers: this.options.mcpServers ?? [],
+      })
     } catch (error) {
-      if (sessionNotFound(error)) return "missing"
+      if (sessionNotFound(error) || sessionEnded(error)) return "missing"
       throw this.unverified("resume failed", error)
     }
-    // Vibe resets model, level and mode on resume, so leave them unknown here and let the next turn re-apply them.
-    this.live.set(sessionID, {
+    const live: Live = {
       acpSessionId: record.acpSessionId,
       generation: this.client.generation,
-    })
+      // 3.2.2 resume reports the live state, so no redundant set_config_option is needed; older builds return
+      // nothing here and the next turn re-applies model, level and mode as before.
+      model: setup?.configOptions?.find((option) => option.id === MODEL_CONFIG_ID)?.currentValue,
+      level: thinkingOf(setup?.configOptions)?.default,
+      mode: modeOf(setup?.configOptions) ?? setup?.modes?.currentModeId,
+    }
+    this.live.set(sessionID, live)
+    if (this.options.mode && live.mode !== this.options.mode) {
+      try {
+        await this.setConfig(live, MODE_CONFIG_ID, this.options.mode)
+        live.mode = this.options.mode
+      } catch (error) {
+        this.options.debug?.("mode option not applied after resume", String(error))
+      }
+    }
     return "ok"
   }
 
@@ -283,8 +385,9 @@ export class VibeSessions {
       live.level = undefined
       // Switching model can reset the session mode (`mistral-medium-latest` does), so repair it when it moved.
       const now = modeOf(configured)
-      if (now) live.mode = now
-      if (live.mode && now && now !== live.mode) await this.setConfig(live, MODE_CONFIG_ID, live.mode)
+      const previousMode = live.mode
+      if (previousMode && now && now !== previousMode) await this.setConfig(live, MODE_CONFIG_ID, previousMode)
+      else if (!previousMode && now) live.mode = now
     }
     const thinking = this.options.catalog?.(request.modelId)?.thinking
     if (!thinking) return
@@ -301,10 +404,21 @@ export class VibeSessions {
     }
   }
 
+  /** Applies a `config_option_update` to the live session state (3.2.2). */
+  private syncLive(live: Live, options: ConfigOption[] | undefined) {
+    if (!options) return
+    const model = options.find((option) => option.id === MODEL_CONFIG_ID)?.currentValue
+    if (model) live.model = model
+    const thinking = thinkingOf(options)
+    if (thinking) live.level = thinking.default
+    const mode = modeOf(options)
+    if (mode) live.mode = mode
+  }
+
   /** `session/set_config_option` echoes the whole option list, which is where a mode change becomes visible. */
-  private async setConfig(live: Live, configId: string, value: string) {
+  private async setConfig(target: Pick<Live, "acpSessionId">, configId: string, value: string) {
     const configured = await this.client.request<{ configOptions?: ConfigOption[] }>("session/set_config_option", {
-      sessionId: live.acpSessionId,
+      sessionId: target.acpSessionId,
       configId,
       value,
     })
@@ -361,6 +475,11 @@ export class VibeSessions {
 function sessionNotFound(error: unknown) {
   if (!(error instanceof AcpRpcError)) return false
   return error.code === -32602 && /session.*not found|not found.*session/i.test(error.message)
+}
+
+/** `-31013` (vibe-acp 3.2.2): the recorded conversation has ended; recoverable exactly like "not found". */
+function sessionEnded(error: unknown) {
+  return error instanceof AcpRpcError && error.code === SESSION_ENDED_CODE
 }
 
 function continued(prompt: LanguageModelV3Prompt, groups: readonly Group[], decision: Extract<Decision, { kind: "continue" }>): Rendered {

@@ -141,6 +141,22 @@ describe("choosePermission", () => {
     ]
     expect(choosePermission({ sessionId: "s", options: alwaysOnly }, "allow")).toEqual({ outcome: "selected", optionId: "always" })
   })
+  test("3.2.2 path-scoped permanent grants are never selected", () => {
+    const permanentOnly = [
+      { optionId: "allow_permanent_exact", kind: "allow_always" },
+      { optionId: "allow_permanent_directory_recursive", kind: "allow_always" },
+    ]
+    expect(choosePermission({ sessionId: "s", options: permanentOnly }, "allow")).toEqual({ outcome: "cancelled" })
+    const sessionScoped = [
+      { optionId: "allow_session_exact", kind: "allow_always" },
+      { optionId: "allow_session_directory_recursive", kind: "allow_always" },
+      { optionId: "allow_permanent_exact", kind: "allow_always" },
+    ]
+    expect(choosePermission({ sessionId: "s", options: sessionScoped }, "allow")).toEqual({
+      outcome: "selected",
+      optionId: "allow_session_exact",
+    })
+  })
   test("deny picks a reject option, cancelled when none", () => {
     expect(choosePermission({ sessionId: "s", options }, "deny")).toEqual({ outcome: "selected", optionId: "no" })
     expect(choosePermission({ sessionId: "s", options: [options[0]!] }, "deny")).toEqual({ outcome: "cancelled" })

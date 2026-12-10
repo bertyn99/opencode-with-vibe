@@ -1,5 +1,6 @@
 import type { Plugin, PluginOptions } from "@opencode/plugin"
-import { AcpClient, type AcpClientOptions } from "./acp/client"
+import { AcpClient, choosePermission, type AcpClientOptions, type PermissionOutcome } from "./acp/client"
+import { AcpRpcError, AUTH_CHECK_RETRYABLE_CODE, type AcpMcpServer, type PermissionRequest } from "./acp/types"
 import { createCatalog, discoverOnce, readCatalog, serializeCatalog } from "./catalog"
 import { KIND_HEADER, PROVIDER_ID as MODEL_PROVIDER, SESSION_HEADER, VibeLanguageModel } from "./model"
 import { DEFAULT_CATALOG, PROVIDER_ID, PROVIDER_NAME, PROVIDER_PACKAGE, toModel } from "./models"
@@ -8,7 +9,7 @@ import { cpSync, existsSync, mkdtempSync, rmSync, statSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 import { install, peek, resolve, runtimeKey, type Runtime } from "./runtime"
-import { VibeSessions } from "./sessions"
+import { VibeRetryableError, VibeSessions } from "./sessions"
 import type { SessionRecord } from "./sync/decide"
 
 type VibePlugin = Plugin.Plugin
@@ -59,26 +60,94 @@ export function mirrorProbeHome(): string | undefined {
 
 /** Plugin options, as written in `opencode.jsonc` (`{ "package": "...", "options": { ... } }`). */
 export interface VibeOptions {
-  /** `allow` (default) approves every Vibe permission request; `deny` rejects them. */
-  permission?: "allow" | "deny"
+  /**
+   * How to answer Vibe's permission requests: `allow` (default) auto-approves each one with a one-time
+   * approval, `deny` rejects them, `ask` routes them through OpenCode's own permission prompt.
+   */
+  permission?: "allow" | "deny" | "ask"
+  /** Default Vibe session mode applied on new and resumed conversations (ask | accept-edits | smart-approve | auto-approve). */
+  mode?: string
+  /** Route title generation to this Vibe model id instead of the active chat model. */
+  titleModel?: string
+  /**
+   * `vibe-acp` executable to spawn. Overrides the `VIBE_ACP_BIN` env var. When neither is set, the
+   * `uv tool` location (`~/.local/bin/vibe-acp`) is preferred over a PATH lookup, because GUI-launched
+   * OpenCode often lacks `~/.local/bin` on PATH.
+   */
+  command?: string
   /**
    * Home directory for Vibe state used by model discovery probe only. When omitted, the real home is mirrored into a
    * temp dir (volatile entries excluded) so the probe sees the full model list without mutating the real config.
    */
   probeHome?: string
+  /** Log ACP traffic, extension notifications and internal decisions to stderr (prefixed `[opencode-with-vibe]`). */
+  debug?: boolean
 }
 
 export function readOptions(raw: PluginOptions | undefined): VibeOptions {
   const options = raw as VibeOptions | undefined
   return {
-    permission: options?.permission === "deny" ? "deny" : "allow",
+    permission: options?.permission === "deny" || options?.permission === "ask" ? options.permission : "allow",
+    command: typeof options?.command === "string" ? options.command : undefined,
     probeHome: typeof options?.probeHome === "string" ? options.probeHome : undefined,
+    debug: options?.debug === true,
+    mode: typeof options?.mode === "string" ? options.mode : undefined,
+    titleModel: typeof options?.titleModel === "string" ? options.titleModel : undefined,
   }
+}
+
+/**
+ * Picks the `vibe-acp` executable: the `command` option, then `VIBE_ACP_BIN`, then the `uv tool` install
+ * location when it exists (GUI-launched OpenCode often misses it on PATH), else a bare `vibe-acp` via PATH.
+ */
+export function resolveVibeAcpCommand(option: string | undefined): string {
+  const configured = option ?? process.env.VIBE_ACP_BIN
+  if (configured) return configured
+  const localBin = join(homedir(), ".local", "bin", "vibe-acp")
+  return existsSync(localBin) ? localBin : "vibe-acp"
+}
+
+/** Structural view of OpenCode's MCP server configs (from `ctx.mcp.transform`), enough to serialize for ACP. */
+export type McpServerLike =
+  | { type: "remote"; url: string; headers?: Record<string, string>; oauth?: unknown; disabled?: boolean }
+  | { type: "local"; command: readonly string[]; environment?: Record<string, string>; disabled?: boolean }
+
+const pairs = (record: Record<string, string> | undefined) => Object.entries(record ?? {}).map(([name, value]) => ({ name, value }))
+
+/**
+ * Serializes OpenCode's MCP servers into ACP wire format for `session/new` / `session/resume` (vibe-acp 3.2+):
+ * remote servers become `{ type: "http", name, url, headers: [{name, value}] }`, local stdio servers
+ * `{ name, command, args, env: [{name, value}] }`. Disabled servers, OAuth remotes and empty commands are skipped.
+ */
+export function toAcpMcpServers(entries: readonly (readonly [string, McpServerLike])[]): AcpMcpServer[] {
+  const servers: AcpMcpServer[] = []
+  for (const [name, config] of entries) {
+    if (config.disabled) continue
+    if (config.type === "remote") {
+      if (config.oauth) continue
+      servers.push({ type: "http", name, url: config.url, headers: pairs(config.headers) })
+    } else if (config.command.length > 0) {
+      servers.push({ name, command: config.command[0]!, args: [...config.command.slice(1)], env: pairs(config.environment) })
+    }
+  }
+  return servers
 }
 
 export interface PluginDependencies {
   /** How the vibe-acp process wrapper is built. Tests substitute a scripted fake agent. */
   createClient?: (options: AcpClientOptions) => AcpClient
+}
+
+/**
+ * OpenCode retry policy: pre-delivery retryable failures (resume unverified, sign-in not checkable right now)
+ * sent nothing to the model, so a bounded retry is safe; everything else must not replay (side effects).
+ */
+export function retryDecision(error: unknown, attempt: number): { retry: true; delay: number } | { retry: false } {
+  const retryable =
+    error instanceof VibeRetryableError ||
+    (error instanceof AcpRpcError && error.code === AUTH_CHECK_RETRYABLE_CODE) ||
+    (error as { name?: unknown } | null)?.name === "VibeRetryableError"
+  return retryable && attempt <= 2 ? { retry: true, delay: 2000 } : { retry: false }
 }
 
 export function createPlugin(dependencies: PluginDependencies = {}): VibePlugin {
@@ -88,6 +157,23 @@ export function createPlugin(dependencies: PluginDependencies = {}): VibePlugin 
     async setup(ctx) {
       const options = readOptions(ctx.options)
       const cwd = ctx.location.directory
+      const command = resolveVibeAcpCommand(options.command)
+      const debug = options.debug
+        ? (message: string, data?: unknown) =>
+            console.error(`[opencode-with-vibe] ${message}`, data === undefined ? "" : (JSON.stringify(data)?.slice(0, 300) ?? ""))
+        : undefined
+
+      // Hand OpenCode's MCP servers (remote HTTP and local stdio) to vibe-acp in ACP wire format — accepted
+      // on session/new and session/resume since vibe-acp 3.2 — so Vibe can call the same servers OpenCode would.
+      // Best-effort: a listing failure never blocks startup.
+      const mcpServers: AcpMcpServer[] = []
+      try {
+        await ctx.mcp.transform((editor) => {
+          mcpServers.push(...toAcpMcpServers(editor.list() as unknown as (readonly [string, McpServerLike])[]))
+        })
+      } catch {
+        // sessions are created without extra MCP servers
+      }
 
       // The child process is spawned lazily by the first request, never at startup.
       // A user-supplied home is used as-is and never removed; otherwise we mirror the real home into a temp dir we
@@ -95,14 +181,39 @@ export function createPlugin(dependencies: PluginDependencies = {}): VibePlugin 
       const mirrored = options.probeHome === undefined ? mirrorProbeHome() : undefined
       const ownedProbeHome = options.probeHome === undefined ? mirrored ?? mkdtempSync(join(tmpdir(), "opencode-vibe-probe-")) : undefined
       const probeHome = options.probeHome ?? ownedProbeHome!
+      // `permission: "ask"` routes Vibe's permission requests through OpenCode's own prompt; probe and
+      // throwaway conversations have no OpenCode session, so those fall back to a one-time auto-allow.
+      const onPermission =
+        options.permission === "ask"
+          ? async (request: PermissionRequest): Promise<PermissionOutcome> => {
+              const opencodeId = sessions.opencodeSessionFor(request.sessionId)
+              if (!opencodeId) return choosePermission(request, "allow")
+              try {
+                await ctx.permission.assert({
+                  sessionID: opencodeId,
+                  action: "vibe requests permission for a tool call",
+                  resources: request.toolCall?.toolCallId ? [request.toolCall.toolCallId] : [],
+                  metadata: { toolCall: request.toolCall ?? null, options: request.options ?? [] },
+                } as never)
+                return choosePermission(request, "allow")
+              } catch {
+                return choosePermission(request, "deny")
+              }
+            }
+          : undefined
       const client = createClient({
-        permission: options.permission,
+        command,
+        permission: options.permission === "ask" ? "allow" : options.permission,
+        onPermission,
         cwd,
+        debug,
       })
       const probeClient = createClient({
-        permission: options.permission,
+        command,
+        permission: options.permission === "ask" ? "allow" : options.permission,
         cwd,
         env: { ...process.env, VIBE_HOME: probeHome },
+        debug,
       })
 
       const catalog = createCatalog(
@@ -111,6 +222,7 @@ export function createPlugin(dependencies: PluginDependencies = {}): VibePlugin 
           await ctx.storage.set(CATALOG_KEY, serializeCatalog(next))
           await ctx.provider.reload()
         },
+        debug,
       )
 
       const sessions = new VibeSessions(
@@ -118,16 +230,40 @@ export function createPlugin(dependencies: PluginDependencies = {}): VibePlugin 
         {
           get: (key) => ctx.storage.get(key),
           set: (key, value: SessionRecord) => ctx.storage.set(key, value as unknown as Parameters<typeof ctx.storage.set>[1]),
+          remove: (key) => ctx.storage.remove(key),
         },
         {
           cwd,
+          mcpServers,
+          debug,
+          mode: options.mode,
           catalog: catalog.find,
           // Looks up which thinking levels each model offers, once, without sending any prompt.
-          onChatSession: discoverOnce(() => probeCatalog(probeClient, cwd), catalog.update),
+          onChatSession: discoverOnce(() => probeCatalog(probeClient, cwd, debug), catalog.update, debug),
         },
       )
 
       let disposed = false
+
+      // Forward OpenCode session deletions to Vibe (ACP `session/delete`, vibe-acp 3.2.1+), so the
+      // Vibe-side conversation does not linger after the OpenCode session is gone.
+      const events = new AbortController()
+      void (async () => {
+        try {
+          for await (const event of ctx.event.subscribe({
+            types: ["session.deleted", "session.forked", "session.renamed"],
+            signal: events.signal,
+          })) {
+            if (event.location && event.location.directory !== cwd) continue
+            if (event.type === "session.deleted") await sessions.forget(event.data.sessionID).catch(() => {})
+            else if (event.type === "session.forked") await sessions.fork(event.data.sessionID, event.data.parentID).catch(() => {})
+            else if (event.type === "session.renamed") await sessions.rename(event.data.sessionID, event.data.title).catch(() => {})
+          }
+        } catch {
+          // the event stream ends on dispose
+        }
+      })()
+
       const runtime: Runtime = {
         run: (request) => sessions.run(request),
         model: catalog.find,
@@ -137,6 +273,7 @@ export function createPlugin(dependencies: PluginDependencies = {}): VibePlugin 
         dispose: async () => {
           if (disposed) return
           disposed = true
+          events.abort()
           sessions.dispose()
           await Promise.allSettled([client.dispose(), probeClient.dispose()])
           if (ownedProbeHome) rmSync(ownedProbeHome, { recursive: true, force: true })
@@ -184,14 +321,67 @@ export function createPlugin(dependencies: PluginDependencies = {}): VibePlugin 
           },
           { providerID: MODEL_PROVIDER },
         ),
-        // Replaying a failed step would repeat Vibe's side effects (file writes, commands) and permanent auth errors.
+        // Replaying a failed step would repeat Vibe's side effects (file writes, commands) and permanent auth
+        // errors — but a pre-delivery retryable failure (resume unverified, sign-in not checkable right now)
+        // sent nothing to the model, so a bounded retry is safe.
         ctx.session.hook(
           "retry",
           (event) => {
-            event.decision = { retry: false }
+            event.decision = retryDecision(event.error, event.attempt)
           },
           { providerID: PROVIDER_ID },
         ),
+        // `titleModel`: route title generation to a cheaper Vibe model instead of the active chat model.
+        ...(options.titleModel
+          ? [
+              ctx.session.hook(
+                "experimental.model.resolve",
+                (event) => {
+                  if (event.kind === "title") event.model = { providerID: PROVIDER_ID, id: options.titleModel! } as typeof event.model
+                },
+                { providerID: PROVIDER_ID },
+              ),
+            ]
+          : []),
+        // Slash commands: `/vibe-logout` (ACP `logout`, vibe-acp 3.2.1+), `/vibe-status`, `/vibe-mode`.
+        ctx.command?.transform((editor) => {
+          editor.add({
+            name: "vibe-logout",
+            description: "Sign Mistral Vibe out (clears its stored credentials)",
+            execute: async () => {
+              await client.logout()
+            },
+          })
+          editor.add({
+            name: "vibe-status",
+            description: "Show Mistral Vibe sign-in status via ACP `_auth/status`",
+            execute: async (input) => {
+              const status = await client.request("_auth/status", {}).catch((error: unknown) => ({ error: String(error) }))
+              await ctx.session.synthetic({
+                sessionID: input.sessionID,
+                text: `vibe status: ${JSON.stringify(status)}`,
+                resume: false,
+              } as never)
+            },
+          })
+          editor.add({
+            name: "vibe-mode",
+            description: "Show or set the Vibe session mode (ask | accept-edits | smart-approve | auto-approve)",
+            execute: async (input) => {
+              const text = typeof input.prompt === "string" ? input.prompt : JSON.stringify(input.prompt)
+              const match = /(ask|accept-edits|smart-approve|auto-approve)/.exec(text)
+              let reply: string
+              if (match) {
+                const mode = match[1]!
+                const applied = await sessions.setMode(input.sessionID, mode).catch(() => undefined)
+                reply = applied ? `vibe mode set to ${applied}` : "no vibe conversation for this session yet"
+              } else {
+                reply = "usage: /vibe-mode <ask|accept-edits|smart-approve|auto-approve>"
+              }
+              await ctx.session.synthetic({ sessionID: input.sessionID, text: reply, resume: false } as never)
+            },
+          })
+        }) ?? Promise.resolve({ dispose: async () => {} }),
       ]).catch(async (error) => {
         // A failed setup must not leave a live runtime (and its vibe-acp process) behind.
         await release()

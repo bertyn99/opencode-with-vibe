@@ -33,8 +33,12 @@ class FakeOpenCode {
       storage: {
         get: async (key: string) => this.store.get(key),
         set: async (key: string, value: unknown) => void this.store.set(key, structuredClone(value)),
+        remove: async (key: string) => void this.store.delete(key),
       },
       provider: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
+      mcp: { transform: async () => ({ dispose: async () => {} }), list: async () => ({ data: [] }), reload: async () => {} },
+      event: { subscribe: () => (async function* () {})() },
+      command: { transform: async () => ({ dispose: async () => {} }), list: async () => [], reload: async () => {} },
       aisdk: {
         hook: async (_name: string, callback: (event: { sdk?: any }) => void) => {
           this.sdkHooks.add(callback)

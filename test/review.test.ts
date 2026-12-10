@@ -66,7 +66,7 @@ describe("C1: a turn that vibe took but did not finish is not sent again", () =>
     const env = fakeEnv()
     const { model, store } = setup(env)
     const failed = await run(model(), [user("script:reject")])
-    expect(errorOf(failed.parts).message).toMatch(/not signed in|not logged in/)
+    expect(errorOf(failed.parts).message).toMatch(/not signed in|not logged in|refused the sign-in/)
     expect(store.data.size).toBe(0)
     await run(model(), [user("script:reject"), user("script:echo")])
     expect(promptTexts(env).at(-1)).toBe("script:reject\nscript:echo")
@@ -382,13 +382,19 @@ describe("minor items", () => {
     expect(block("image/png", new URL("data:image/png;base64,QUJD"))).toEqual({ type: "image", data: "QUJD", mimeType: "image/png" })
   })
 
-  test("m3: URL images and other files get accurate warnings", () => {
+  test("m3: URL images get accurate warnings; other files forward as resource/resource_link blocks", () => {
     const url = userContent([fileMessage("image/png", new URL("https://example.com/a.png"), "a.png")])
     expect(url.warnings[0]).toMatch(/cannot fetch image URLs/)
     expect(url.blocks[0]).toMatchObject({ type: "text" })
-    const pdf = userContent([fileMessage("application/pdf", "QUJD", "x.pdf")])
-    expect(pdf.warnings[0]).toMatch(/only images/)
     expect(userContent([fileMessage("image/png", "https://example.com/a.png")]).warnings[0]).toMatch(/cannot fetch image URLs/)
+    // non-image files are forwarded to vibe (embeddedContext), not dropped with a warning
+    const pdf = userContent([fileMessage("application/pdf", "QUJD", "x.pdf")])
+    expect(pdf.warnings).toEqual([])
+    expect(pdf.blocks[0]).toEqual({ type: "resource", resource: { uri: "file:///x.pdf", mimeType: "application/pdf", blob: "QUJD" } })
+    const txt = userContent([fileMessage("text/markdown", Buffer.from("# hi").toString("base64"), "n.md")])
+    expect(txt.blocks[0]).toEqual({ type: "resource", resource: { uri: "file:///n.md", mimeType: "text/markdown", text: "# hi" } })
+    const link = userContent([fileMessage("application/pdf", new URL("https://example.com/x.pdf"), "x.pdf")])
+    expect(link.blocks[0]).toEqual({ type: "resource_link", uri: "https://example.com/x.pdf", name: "x.pdf", mimeType: "application/pdf" })
   })
 
   test("the new AcpClient option is accepted next to the old ones", () => {

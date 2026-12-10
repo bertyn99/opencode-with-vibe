@@ -261,11 +261,8 @@ describe("restart reattach", () => {
     expect(names).toContain("session/resume")
     // resume is verified directly: no listing has to be searched
     expect(names).not.toContain("session/list")
-    // model and level are re-applied after resume because vibe resets them
-    expect(methods(env, "session/set_config_option").map((entry) => [entry.params.configId, entry.params.value])).toEqual([
-      ["model", "zai-glm-5-3"],
-      ["thinking", "max"],
-    ])
+    // vibe-acp 3.2.2 resume reports the live state, so nothing is re-applied
+    expect(methods(env, "session/set_config_option")).toEqual([])
     expect(promptTexts(env)).toEqual(["hello", "again"])
   })
 

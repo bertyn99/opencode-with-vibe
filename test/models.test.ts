@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { DEFAULT_CATALOG, PROVIDER_PACKAGE, toModel } from "../src/models"
-import { mirrorProbeHome, readOptions } from "../src/plugin"
+import { mirrorProbeHome, readOptions, resolveVibeAcpCommand } from "../src/plugin"
 
 describe("model catalog", () => {
   test("the provider package is an aisdk tag", () => {
@@ -45,16 +45,33 @@ describe("model catalog", () => {
 
 describe("plugin options", () => {
   test("permission defaults to allow", () => {
-    expect(readOptions(undefined)).toEqual({ permission: "allow" })
+    expect(readOptions(undefined)).toEqual({ permission: "allow", debug: false })
   })
 
-  test("only permission is read; anything else is ignored", () => {
-    expect(readOptions({ permission: "deny" })).toEqual({ permission: "deny" })
-    expect(readOptions({ permission: "whatever", command: "C:\\vibe.exe", debug: "x.log" })).toEqual({ permission: "allow" })
+  test("permission, command and debug are read; anything else is ignored", () => {
+    expect(readOptions({ permission: "deny" })).toEqual({ permission: "deny", debug: false })
+    expect(readOptions({ permission: "whatever", command: "C:\\vibe.exe", debug: "x.log" })).toEqual({ permission: "allow", command: "C:\\vibe.exe", debug: false })
+    expect(readOptions({ permission: "allow", debug: true })).toEqual({ permission: "allow", debug: true })
+  })
+
+  test("resolveVibeAcpCommand: the option wins over VIBE_ACP_BIN, which wins over PATH lookup", () => {
+    const saved = process.env.VIBE_ACP_BIN
+    try {
+      process.env.VIBE_ACP_BIN = "/env/vibe-acp"
+      expect(resolveVibeAcpCommand("/opt/vibe-acp")).toBe("/opt/vibe-acp")
+      expect(resolveVibeAcpCommand(undefined)).toBe("/env/vibe-acp")
+      delete process.env.VIBE_ACP_BIN
+      // Without option or env, a uv-tool install in ~/.local/bin is preferred over bare PATH lookup.
+      const localBin = join(process.env.HOME ?? "", ".local", "bin", "vibe-acp")
+      expect(resolveVibeAcpCommand(undefined)).toBe(existsSync(localBin) ? localBin : "vibe-acp")
+    } finally {
+      if (saved === undefined) delete process.env.VIBE_ACP_BIN
+      else process.env.VIBE_ACP_BIN = saved
+    }
   })
 
   test("an explicit probeHome option is honoured as-is", () => {
-    expect(readOptions({ permission: "allow", probeHome: "C:\\probe-home" })).toEqual({ permission: "allow", probeHome: "C:\\probe-home" })
+    expect(readOptions({ permission: "allow", probeHome: "C:\\probe-home" })).toEqual({ permission: "allow", probeHome: "C:\\probe-home", debug: false })
   })
 })
 

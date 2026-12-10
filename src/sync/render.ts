@@ -13,7 +13,7 @@ export interface Rendered {
   warnings: string[]
 }
 
-/** ACP content for user messages. Images go through as image blocks, other files become a text note. */
+/** ACP content for user messages. Images go through as image blocks; other files as `resource` / `resource_link`. */
 export function userContent(messages: readonly LanguageModelV3Message[]): Rendered {
   const blocks: ContentBlock[] = []
   const warnings: string[] = []
@@ -27,6 +27,18 @@ export function userContent(messages: readonly LanguageModelV3Message[]): Render
       const image = imageBlock(part)
       if (image.block) {
         blocks.push(image.block)
+        continue
+      }
+      // Image handling stays as-is: a URL image vibe cannot fetch warns instead of becoming a resource_link.
+      if (!part.mediaType.startsWith("image/")) {
+        const file = resourceBlock(part)
+        if (file.block) {
+          blocks.push(file.block)
+          continue
+        }
+        const label = part.filename ?? part.mediaType
+        warnings.push(`File "${label}" (${part.mediaType}) was not forwarded: ${file.reason}.`)
+        blocks.push({ type: "text", text: `[attachment not available: ${label} (${part.mediaType})]` })
         continue
       }
       const label = part.filename ?? part.mediaType
@@ -53,6 +65,41 @@ function imageBlock(part: FilePart): { block: ContentBlock; reason?: undefined }
   }
   const data = typeof part.data === "string" ? part.data : Buffer.from(part.data).toString("base64")
   return { block: { type: "image", data, mimeType: concreteImageType(part.mediaType) } }
+}
+
+const TEXT_MIME = /^(text\/|application\/(json|xml|javascript|x-sh|yaml|x-yaml|toml|csv|markdown|svg\+xml))/i
+
+/**
+ * Non-image files go to vibe as ACP `resource` blocks (inlined UTF-8 text or a base64 blob) when the content is
+ * at hand, or as a `resource_link` when it is only a remote URL (vibe-acp 3.2.2 advertises `embeddedContext`).
+ */
+function resourceBlock(part: FilePart): { block: ContentBlock; reason?: undefined } | { block?: undefined; reason: string } {
+  const label = part.filename ?? part.mediaType
+  if (part.data instanceof URL && /^https?:/i.test(part.data.protocol)) {
+    return { block: { type: "resource_link", uri: part.data.href, name: label, mimeType: part.mediaType } }
+  }
+  if (typeof part.data === "string" && /^https?:/i.test(part.data)) {
+    return { block: { type: "resource_link", uri: part.data, name: label, mimeType: part.mediaType } }
+  }
+  let base64: string
+  let uri: string
+  if (part.data instanceof URL || (typeof part.data === "string" && part.data.startsWith("data:"))) {
+    const href = part.data instanceof URL ? part.data.href : part.data
+    const match = DATA_URL.exec(href)
+    if (!match) return { reason: "malformed data: URL" }
+    base64 = match[3]!
+    uri = part.filename ? `file:///${encodeURI(part.filename)}` : href
+  } else if (typeof part.data === "string") {
+    base64 = part.data
+    uri = `file:///${encodeURI(label)}`
+  } else {
+    base64 = Buffer.from(part.data).toString("base64")
+    uri = `file:///${encodeURI(label)}`
+  }
+  if (TEXT_MIME.test(part.mediaType)) {
+    return { block: { type: "resource", resource: { uri, mimeType: part.mediaType, text: Buffer.from(base64, "base64").toString("utf8") } } }
+  }
+  return { block: { type: "resource", resource: { uri, mimeType: part.mediaType, blob: base64 } } }
 }
 
 function dataUrl(url: string, declared: string) {
@@ -126,7 +173,10 @@ export function flattenContent(prompt: LanguageModelV3Prompt): Rendered {
     conversation ? `\n<conversation>\n${conversation}\n</conversation>` : "",
   ].join("\n")
   const media = userContent(prompt.filter((message) => message.role === "user").slice(-1))
-  return { blocks: [{ type: "text", text }, ...media.blocks.filter((block) => block.type === "image")], warnings: media.warnings }
+  return {
+    blocks: [{ type: "text", text }, ...media.blocks.filter((block) => block.type !== "text")],
+    warnings: media.warnings,
+  }
 }
 
 function partText(part: UserMessage["content"][number]) {

@@ -42,6 +42,12 @@ const BASE: Record<string, Base> = {
   "zai-glm-5-3-flash": { name: "GLM 5.3 Flash (Mistral Hosted)", levels: ["low", "high", "max"], fallback: "high" },
 }
 const MODELS = Object.entries(BASE).map(([value, model]) => ({ value, name: model.name, description: value }))
+/** 3.2.2 puts `_meta.thinking_levels` on every model option (behind the `metaThinkingLevels` control flag). */
+const modelOptions = () =>
+  MODELS.map((option) => ({
+    ...option,
+    ...(control().metaThinkingLevels ? { _meta: { thinking_levels: BASE[option.value]!.levels } } : {}),
+  }))
 const MODES = [
   { id: "ask", name: "Ask", description: "Requires approval for tool executions" },
   { id: "accept-edits", name: "Accept Edits", description: "Auto-approves file edits only" },
@@ -52,7 +58,7 @@ const MODES = [
   },
   { id: "auto-approve", name: "Auto Approve", description: "Auto-approves all tool executions" },
 ]
-const FRESH = (): Conversation => ({ prompts: 0, model: "zai-glm-5-3", level: "max", mode: "accept-edits" })
+const FRESH = (): Conversation => ({ prompts: 0, model: "zai-glm-5-3", level: "max", mode: control().freshMode ?? "accept-edits" })
 
 const select = (id: string, name: string, category: string, currentValue: string, options: { value: string; name?: string }[]) => ({
   currentValue,
@@ -67,13 +73,14 @@ function configOptions(c: Conversation) {
   const levels = control().noThinking ? [] : BASE[c.model]!.levels
   return [
     select("mode", "Session Mode", "mode", c.mode ?? "accept-edits", MODES.map((mode) => ({ value: mode.id, name: mode.name, description: mode.description }))),
-    select("model", "Model", "model", c.model, MODELS),
+    select("model", "Model", "model", c.model, modelOptions()),
     ...(levels.length
       ? [
           select(
             "thinking",
             "Thinking",
-            "thinking",
+            // 3.2.2 spells the category "thought_level" (behind the `thoughtLevelCategory` control flag).
+            control().thoughtLevelCategory ? "thought_level" : "thinking",
             c.level ?? BASE[c.model]!.fallback,
             levels.map((value) => ({ value, name: value.charAt(0).toUpperCase() + value.slice(1) })),
           ),
@@ -208,6 +215,13 @@ async function prompt(id: unknown, params: any) {
       log({ event: "hold-end", sessionId, at: Date.now() })
       chunk("held")
       return reply(id, { stopReason: "end_turn", usage: usage() })
+    case "config-update": {
+      // 3.2.2 pushes config_option_update when org config or the catalog changes.
+      conversation.mode = "auto-approve"
+      update(sessionId, { sessionUpdate: "config_option_update", configOptions: configOptions(conversation) })
+      chunk(`mode:${conversation.mode}`)
+      return reply(id, { stopReason: "end_turn", usage: usage() })
+    }
     case "rpc-error":
       return fail(id, -32000, "not authenticated: please log in")
     case "error-after-chunk":
@@ -273,13 +287,15 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     }
     case "session/resume": {
       if (control().failResume) return fail(id, -32000, "resume exploded")
+      if (control().resumeEnded) return fail(id, -31013, "Session ended")
       // A resumed conversation keeps its history but starts from the default model and thinking level.
       const previous = disk[params.sessionId]
       // Vibe knows only the conversations it still has on disk; anything else is `Session not found`.
       if (!previous) return fail(id, -32602, `Session not found: ${params.sessionId}`)
       const resumed = { ...FRESH(), prompts: previous.prompts }
       live.set(params.sessionId, resumed)
-      // Like vibe, a resume answers only the mode and config options; the usage update goes out right after.
+      // 3.2.2 answers with the resumed modes/configOptions; 3.1.3 answered `{}` (emulated via legacyResume).
+      if (control().legacyResume) return reply(id, {})
       return newSession(params.sessionId, resumed).then(({ modes, configOptions, _meta }) => reply(id, { modes, configOptions, _meta }))
     }
     case "session/list": {
@@ -297,6 +313,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
         if (!BASE[params.value]) return fail(id, -32602, `Unknown model: ${params.value}. Available: ${Object.keys(BASE).join(", ")}`)
         c.model = params.value
         c.level = BASE[params.value]!.fallback
+        // 3.2.x behavior (behind a flag): switching model resets the session mode.
+        if (control().resetModeOnModelSwitch) c.mode = "ask"
       } else if (params.configId === "thinking") {
         if (!BASE[c.model]!.levels.includes(params.value))
           return fail(id, -32602, `Thinking level "${params.value}" is not offered for model "${BASE[c.model]!.name}"`)
@@ -306,6 +324,24 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       } else return fail(id, -32602, `Unsupported config option ${params.configId}='${params.value}'`)
       return reply(id, { configOptions: configOptions(c) })
     }
+    case "session/fork": {
+      // 3.2.2 `session/fork`: a new conversation cloned from the parent's on-disk state.
+      const parent = disk[params.sessionId] ?? live.get(params.sessionId)
+      if (!parent) return fail(id, -32602, `Session not found: ${params.sessionId}`)
+      const sessionId = crypto.randomUUID()
+      const forked = { ...parent }
+      live.set(sessionId, forked)
+      disk[sessionId] = forked
+      save()
+      return reply(id, { sessionId })
+    }
+    case "_session/set_title": {
+      const c = live.get(params.sessionId) ?? disk[params.sessionId]
+      if (!c) return fail(id, -32602, "Session not found")
+      return reply(id, {})
+    }
+    case "_auth/status":
+      return reply(id, { authenticated: true, method: "browser-auth" })
     case "session/close":
       live.delete(params.sessionId)
       return reply(id, {})

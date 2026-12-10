@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process"
 import {
   AcpRpcError,
+  PLUGIN_VERSION,
   type ContentBlock,
   type JsonObject,
   type PermissionOption,
@@ -14,6 +15,12 @@ export interface AcpClientOptions {
   command?: string
   /** How to answer `session/request_permission`. Default: allow. */
   permission?: "allow" | "deny"
+  /**
+   * Async permission handler (used for `permission: "ask"`). When set, it decides each
+   * `session/request_permission`; the fallback mode applies if it rejects. Invoked without blocking
+   * stdout parsing, so it may take as long as the user needs.
+   */
+  onPermission?: (request: PermissionRequest) => Promise<PermissionOutcome>
   cwd?: string
   /** Replaces the whole argument list (tests run a fake agent through this). */
   argv?: readonly string[]
@@ -28,7 +35,7 @@ export interface AcpClientOptions {
 
 type Pending = { resolve: (value: unknown) => void; reject: (error: Error) => void; method: string }
 type UpdateListener = (update: SessionUpdate) => void
-type PermissionOutcome = { outcome: "selected"; optionId: string } | { outcome: "cancelled" }
+export type PermissionOutcome = { outcome: "selected"; optionId: string } | { outcome: "cancelled" }
 
 const MAX_BACKOFF_MS = 10_000
 const STABLE_RUN_MS = 30_000
@@ -99,7 +106,11 @@ export class AcpClient {
     // A cancel sent before the prompt would outrun the prompt itself and the prompt would run in full.
     if (signal?.aborted) throw abortError()
     const release = this.listen(sessionId, onUpdate)
-    const cancel = () => this.notify("session/cancel", { sessionId })
+    const cancel = () => {
+      this.notify("session/cancel", { sessionId })
+      // Standard ACP cancel, honored since vibe-acp 3.2.1; the notification above covers older builds.
+      if (this.running) void this.send("$/cancel_request", { sessionId }).catch(() => {})
+    }
     signal?.addEventListener("abort", cancel, { once: true })
     try {
       return await this.send<PromptResult>("session/prompt", { sessionId, prompt }, undefined, onSent)
@@ -107,6 +118,16 @@ export class AcpClient {
       signal?.removeEventListener("abort", cancel)
       release()
     }
+  }
+
+  /** Standard ACP `session/delete` (vibe-acp 3.2.1+): deletes the Vibe-side conversation. */
+  async deleteSession(sessionId: string): Promise<void> {
+    await this.request("session/delete", { sessionId })
+  }
+
+  /** Standard ACP `logout` (vibe-acp 3.2.1+): signs Vibe out and clears its stored credentials. */
+  async logout(): Promise<void> {
+    await this.request("logout", {})
   }
 
   listen(sessionId: string, listener: UpdateListener) {
@@ -215,7 +236,7 @@ export class AcpClient {
           protocolVersion: 1,
           // No fs or terminal capabilities: vibe runs its own tools and never calls back for them.
           clientCapabilities: {},
-          clientInfo: { name: "opencode-with-vibe", version: "0.1.1" },
+          clientInfo: { name: "opencode-with-vibe", version: PLUGIN_VERSION },
         }),
         failed,
         timeout,
@@ -285,6 +306,8 @@ export class AcpClient {
     if (method !== undefined && id !== undefined) return this.handleRequest(id, method, message.params)
     if (method !== undefined) {
       if (method === "session/update") this.route(message.params as { sessionId?: string; update?: SessionUpdate })
+      // Vibe extension notifications (`_session/retrying`, `_config/changed`, ...): no handler, but logged in debug mode.
+      else if (method.startsWith("_")) this.options.debug?.("notify", { method, params: message.params })
       return
     }
     if (typeof id !== "number") return
@@ -309,9 +332,15 @@ export class AcpClient {
 
   private handleRequest(id: number | string, method: string, params: unknown) {
     if (method === "session/request_permission") {
-      const outcome = choosePermission(params as PermissionRequest, this.options.permission ?? "allow")
+      const request = params as PermissionRequest
+      const fallback = this.options.permission === "deny" ? "deny" : "allow"
       // Vibe reads a nested `outcome` object; a flat `{outcome, optionId}` is ignored and the call hangs.
-      this.write({ jsonrpc: "2.0", id, result: { outcome } })
+      const answer = (outcome: PermissionOutcome) => this.write({ jsonrpc: "2.0", id, result: { outcome } })
+      if (this.options.onPermission) {
+        void this.options.onPermission(request).then(answer, () => answer(choosePermission(request, fallback)))
+      } else {
+        answer(choosePermission(request, fallback))
+      }
       return
     }
     // vibe-acp never needs client-side fs/terminal when those capabilities are not advertised.
@@ -338,9 +367,10 @@ export class AcpClient {
  * Vibe offers `allow_once`, `allow_always` (twice: session and permanent) and `reject_once` — no `reject_always`,
  * so a denial falls back to `cancelled` only when the agent offers no reject option at all.
  *
- * Approval is deliberately one-time: `allow_always_permanent` writes standing approval into the user's Vibe
- * config, which a plugin that auto-answers every request must not do. So `allow_once` wins over any `allow_always`,
- * and the permanent variant is only ever picked when no other allow option exists at all.
+ * Approval is deliberately one-time: permanent grants (`allow_always_permanent` and 3.2.2's path-scoped
+ * `allow_permanent_exact` / `allow_permanent_directory_recursive`) write standing approval into the user's Vibe
+ * config, which a plugin that auto-answers every request must never select. So `allow_once` wins over any
+ * `allow_always`, and any option whose id contains "permanent" is never picked at all.
  */
 export function choosePermission(request: PermissionRequest, mode: "allow" | "deny"): PermissionOutcome {
   const options = request.options ?? []
@@ -355,8 +385,8 @@ export function choosePermission(request: PermissionRequest, mode: "allow" | "de
     // An exact `allow_once` id first; anything reject-related with that id is not reachable here.
     options.find((option) => option.optionId === "allow_once") ??
     find("allow_once") ??
-    // Last resort: any allow option, but never the one that persists approval in the user's config.
-    options.find((option) => option.kind === "allow_always" && option.optionId !== "allow_always_permanent")
+    // Last resort: any allow option, but never one that persists approval in the user's config.
+    options.find((option) => option.kind === "allow_always" && !option.optionId.includes("permanent"))
   const choice = mode === "allow" ? findAllow() : find("reject_once")
   if (!choice) return { outcome: "cancelled" }
   return { outcome: "selected", optionId: choice.optionId }

@@ -21,7 +21,7 @@ const client = new AcpClient({
 })
 const sessions = new VibeSessions(
   client,
-  { get: async (k) => records.get(k), set: async (k, v: SessionRecord) => void records.set(k, structuredClone(v)) },
+  { get: async (k) => records.get(k), set: async (k, v: SessionRecord) => void records.set(k, structuredClone(v)), remove: async (k) => void records.delete(k) },
   { cwd, catalog: lookup },
 )
 const model = new VibeLanguageModel(MODEL, {
