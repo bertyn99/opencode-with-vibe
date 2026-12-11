@@ -3,6 +3,13 @@
 An [OpenCode](https://opencode.ai) plugin that adds **Mistral Vibe** as a model provider (`vibe/...`) by the official
 **`vibe-acp`** binary over the [Agent Client Protocol](https://agentclientprotocol.com). OpenCode **v2** only.
 
+- Models and thinking levels are discovered live from `vibe-acp` — no hard-coded model list to maintain
+- Context limits come from Vibe's own catalogue cache, so OpenCode shows the same numbers the Vibe CLI does
+- Models your Vibe hides are hidden in OpenCode's picker too
+- Vibe's plan updates appear as OpenCode's todo list
+- MCP servers configured in OpenCode are forwarded to Vibe; file attachments go through as ACP resource blocks
+- OpenCode sessions, renames, forks and deletions stay in sync with Vibe
+
 ## ToS
 
 This plugin only runs the official `vibe-acp` binary that you installed and logged into yourself. It **doesn't**
@@ -25,13 +32,16 @@ Other plugins emulate API calls, so they will eventually get banned. This plugin
 
 ### Options
 
-| Option       | Type                 | Default | Meaning                                                                                                             |
-| ------------ | -------------------- | ------- | ------------------------------------------------------------------------------------------------------------------- |
-| `permission` | `"allow"` / `"deny"` / `"ask"` | `allow` | How to answer Vibe's permission requests. **`allow` answers each with a one-time approval** (`allow_once`) and never writes standing approval into your Vibe config; `deny` rejects; `ask` routes each request through OpenCode's own permission prompt |
-| `command`    | `string`             | auto    | `vibe-acp` executable to spawn. Default resolution: `VIBE_ACP_BIN` env var, then `~/.local/bin/vibe-acp` if present, then `vibe-acp` on `PATH` |
-| `mode`       | `string`             | unset   | Default Vibe session mode applied on new and resumed conversations (`ask`, `accept-edits`, `smart-approve`, `auto-approve`) |
-| `titleModel` | `string`             | unset   | Route title generation to this Vibe model id instead of the active chat model |
-| `debug`      | `boolean`            | `false` | Log ACP traffic, extension notifications and internal decisions to stderr (`[opencode-with-vibe] …`) |
+Options go under the plugin entry in `opencode.jsonc` (`{ "package": "opencode-with-vibe", "options": { ... } }`).
+
+| Option       | Type                            | Default | Meaning                                                                                                                             |
+| ------------ | ------------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `permission` | `"allow"` / `"deny"` / `"ask"`  | `allow` | How to answer Vibe's permission requests. **`allow` answers each with a one-time approval** (`allow_once`) and never writes standing approval into your Vibe config; `deny` rejects; `ask` routes each request through OpenCode's own permission prompt |
+| `command`    | `string`                        | auto    | `vibe-acp` executable to spawn. Default resolution: `VIBE_ACP_BIN` env var, then `~/.local/bin/vibe-acp` if present, then `vibe-acp` on `PATH` |
+| `mode`       | `string`                        | unset   | Default Vibe session mode applied on new and resumed conversations (`ask`, `accept-edits`, `smart-approve`, `auto-approve`)          |
+| `titleModel` | `string`                        | unset   | Route title generation to this Vibe model id instead of the active chat model                                                        |
+| `probeHome`  | `string`                        | unset   | Vibe home directory used by the model-discovery probe only. By default the real `~/.vibe` is mirrored into a temp dir (volatile entries excluded), so probing never mutates your real config |
+| `debug`      | `boolean`                       | `false` | Log ACP traffic, extension notifications and internal decisions to stderr (`[opencode-with-vibe] …`)                                 |
 
 `vibe-acp` takes no arguments; it is started in the project directory and inherits your existing Vibe sign-in. The
 plugin never calls `authenticate`, because the CLI is already logged in.
@@ -55,8 +65,26 @@ fall back to switching a scratch session through each model. Until the probe fin
 models `vibe-acp` 3.1.3 shipped with is used. Live `config_option_update` notifications keep the active model, level
 and mode in sync.
 
-Every model becomes one OpenCode model, and each `thinking` level becomes a variant (`vibe/mistral-large-4-0#high`).
-The context window shown by OpenCode comes from the `usage_update.size` that Vibe sends once a model has been used.
+Every model becomes one OpenCode model, and each `thinking` level becomes a variant of it — so
+`mistral-large-4-0` with thinking `high` is the same model at the `high` variant, not a second model.
+
+**Context limits** are read at startup from Vibe's model catalogue cache (`~/.vibe/model_catalog_cache.json`,
+mirrored for the probe) — each model gets its effective limit: the explicit `auto_compact_threshold` when Vibe sets
+one, otherwise the default compaction threshold of its window. This is the same number the Vibe CLI shows context
+use against, so it is correct from the first turn. Once a model has been used, live `usage_update.size` messages
+keep it current.
+
+**Hidden models** are mirrored too: Vibe's experiment filter
+(`vibe_cli_model_catalog_filter` in its experiment caches) hides certain models from the CLI's own picker; the
+plugin marks the same models hidden, so OpenCode's picker only offers what your Vibe offers. Models Vibe no longer
+lists stay registered but disabled, and recover automatically when Vibe lists them again.
+
+### Plans and todos
+
+Vibe sends its plan as ACP `session_update: "plan"` updates. The plugin renders each one as a todo list in OpenCode
+(synthetic provider-executed `todowrite` calls), so Vibe's current plan — entries, statuses and priorities — shows
+up in OpenCode's todo UI like a native plan. Re-sends of an unchanged plan are deduplicated, and the synthetic
+calls are kept out of context fingerprints and rendered history.
 
 ### Session modes
 
