@@ -18,6 +18,7 @@ type Conversation = { prompts: number; model: string; level?: string; mode?: str
 const disk: Record<string, Conversation> = STATE && existsSync(STATE) ? JSON.parse(readFileSync(STATE, "utf8")) : {}
 const live = new Map<string, Conversation>()
 const cancels = new Map<string, () => void>()
+const promptSessions = new Map<unknown, string>()
 const waiters = new Map<number, (message: any) => void>()
 let nextRequest = 1000
 
@@ -27,7 +28,7 @@ const log = (entry: unknown) => LOG && appendFileSync(LOG, JSON.stringify(entry)
 const save = () => STATE && writeFileSync(STATE, JSON.stringify(disk))
 const send = (message: unknown) => process.stdout.write(JSON.stringify(message) + "\n")
 const reply = (id: unknown, result: unknown) => send({ jsonrpc: "2.0", id, result })
-const fail = (id: unknown, code: number, message: string) => send({ jsonrpc: "2.0", id, error: { code, message, data: null } })
+const fail = (id: unknown, code: number, message: string, data: unknown = null) => send({ jsonrpc: "2.0", id, error: { code, message, data } })
 const update = (sessionId: string, body: Record<string, unknown>) =>
   send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: body } })
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -131,7 +132,37 @@ async function prompt(id: unknown, params: any) {
   if (!conversation) return fail(id, -32602, `Session not found: ${sessionId}`)
   if ((conversation as { running?: boolean }).running) return fail(id, -32603, "A turn is already running")
   const text: string = (params.prompt ?? []).map((block: any) => block.text ?? "").join("\n")
-  const script = [...text.matchAll(/script:([a-z-]+)/g)].at(-1)?.[1] ?? "echo"
+  const chunk = (value: string) => update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: value } })
+  if (text.trim().startsWith("/compact")) {
+    if (control().failCompact) return fail(id, -31006, "Compaction failed")
+    if (control().compactEmpty) {
+      chunk("No conversation history to compact yet.")
+      return reply(id, { stopReason: "end_turn", usage: usage() })
+    }
+    const summary = control().compactSummary ?? "Compacted summary of previous turns."
+    update(sessionId, {
+      sessionUpdate: "tool_call_update",
+      toolCallId: "compact_1",
+      status: "completed",
+      title: "Compacted conversation history",
+      content: [{ type: "content", content: { type: "text", text: summary } }],
+    })
+    return reply(id, { stopReason: "end_turn", usage: usage() })
+  }
+  if (text.trim() === "/reload") {
+    chunk("Reloaded Vibe configuration and skills.")
+    return reply(id, { stopReason: "end_turn", usage: usage() })
+  }
+  if (text.trim().startsWith("/mcp")) {
+    chunk("MCP status: ok")
+    return reply(id, { stopReason: "end_turn", usage: usage() })
+  }
+  const script = [...text.matchAll(/script:([a-z0-9_-]+)/g)].at(-1)?.[1] ?? "echo"
+  if (script.startsWith("err-")) {
+    const raw = script.slice(4)
+    const code = Number(raw.startsWith("-") ? raw : `-${raw}`)
+    return fail(id, code, `simulated rpc error ${code}`, control().errorData ?? null)
+  }
   // A refusal that arrives before vibe has taken the message (no echo, nothing recorded).
   if (script === "reject") return fail(id, -32000, "not authenticated: please log in")
   conversation.prompts++
@@ -141,11 +172,10 @@ async function prompt(id: unknown, params: any) {
   update(sessionId, { sessionUpdate: "user_message_chunk", content: { type: "text", text }, messageId: crypto.randomUUID() })
   update(sessionId, {
     used: 100,
-    size: CONTEXT_WINDOW,
+    size: control().contextSize ?? CONTEXT_WINDOW,
     sessionUpdate: "usage_update",
     _meta: { steps: 0, promptTokens: 100, completionTokens: 0, cachedTokens: 50, totalTokens: 100, tokensPerSecond: 0, lastTurnDuration: 0, lastTurnTotalTokens: 0 },
   })
-  const chunk = (value: string) => update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: value } })
 
   switch (script) {
     case "config":
@@ -199,10 +229,84 @@ async function prompt(id: unknown, params: any) {
       chunk(`unknown:${response.error?.code}`)
       return reply(id, { stopReason: "end_turn", usage: usage() })
     }
+    case "elicit-single": {
+      const response = await request("elicitation/create", {
+        sessionId,
+        toolCallId: "call_elicit_1",
+        mode: "form",
+        message: "Pick a framework",
+        requestedSchema: {
+          description: "Framework Choice",
+          required: ["framework"],
+          properties: {
+            framework: {
+              type: "string",
+              title: "Framework",
+              description: "Which framework do you prefer?",
+              oneOf: [
+                { const: "bun", title: "Bun" },
+                { const: "node", title: "Node.js" },
+              ],
+            },
+          },
+        },
+      })
+      chunk(`elicit:${JSON.stringify(response.result ?? response.error)}`)
+      return reply(id, { stopReason: "end_turn", usage: usage() })
+    }
+    case "elicit-multi": {
+      const response = await request("elicitation/create", {
+        sessionId,
+        toolCallId: "call_elicit_2",
+        mode: "form",
+        message: "Pick features",
+        requestedSchema: {
+          required: ["features"],
+          properties: {
+            features: {
+              type: "array",
+              title: "Features",
+              items: {
+                anyOf: [
+                  { const: "lint", title: "Linter" },
+                  { const: "test", title: "Tests" },
+                ],
+              },
+            },
+          },
+        },
+      })
+      chunk(`elicit:${JSON.stringify(response.result ?? response.error)}`)
+      return reply(id, { stopReason: "end_turn", usage: usage() })
+    }
+    case "retrying": {
+      send({ jsonrpc: "2.0", method: "_session/retrying", params: { sessionId, category: "rate_limit", detail: "Retrying in 1s..." } })
+      await sleep(15)
+      chunk("recovered")
+      return reply(id, { stopReason: "end_turn", usage: usage() })
+    }
+    case "delegate-io": {
+      const writeRes = await request("fs/write_text_file", { sessionId, path: control().delegatePath ?? "/tmp/vibe-delegate-test.txt", content: "hello-line1\nhello-line2\nhello-line3\n" })
+      const readRes = await request("fs/read_text_file", { sessionId, path: control().delegatePath ?? "/tmp/vibe-delegate-test.txt", line: 2, limit: 1 })
+      const termCreate = await request("terminal/create", { sessionId, command: "echo", args: ["term-ok"], outputByteLimit: 1024 })
+      const terminalId = termCreate.result?.terminalId
+      const termWait = terminalId ? await request("terminal/wait_for_exit", { sessionId, terminalId }) : undefined
+      const termOut = terminalId ? await request("terminal/output", { sessionId, terminalId }) : undefined
+      if (terminalId) await request("terminal/release", { sessionId, terminalId })
+      chunk(`io:${JSON.stringify({ write: writeRes.result ?? writeRes.error, read: readRes.result ?? readRes.error, termWait: termWait?.result, termOut: termOut?.result })}`)
+      return reply(id, { stopReason: "end_turn", usage: usage() })
+    }
     case "slow": {
       chunk("partial")
+      let timer: ReturnType<typeof setTimeout> | undefined
       const cancelled = new Promise<void>((resolve) => cancels.set(sessionId, resolve))
-      await Promise.race([cancelled, sleep(10_000)])
+      await Promise.race([
+        cancelled,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, 10_000)
+        }),
+      ])
+      clearTimeout(timer)
       cancels.delete(sessionId)
       // Like vibe: a cancelled turn still reports the usage it had reached.
       return reply(id, { stopReason: "cancelled", usage: usage() })
@@ -240,6 +344,61 @@ async function prompt(id: unknown, params: any) {
       await sleep(20)
       process.exit(1)
     // eslint-disable-next-line no-fallthrough
+    case "plan":
+      update(sessionId, {
+        sessionUpdate: "plan",
+        entries: [
+          { content: "Read files", status: "in_progress", priority: "high" },
+          { content: "Write tests", status: "pending", priority: "medium" },
+        ],
+      })
+      chunk("planned")
+      update(sessionId, {
+        sessionUpdate: "plan",
+        entries: [
+          { content: "Read files", status: "completed", priority: "high" },
+          { content: "Write tests", status: "completed", priority: "medium" },
+        ],
+      })
+      return reply(id, { stopReason: "end_turn", usage: usage() })
+    case "plan-dup":
+      update(sessionId, {
+        sessionUpdate: "plan",
+        entries: [{ content: "Same step", status: "pending" }],
+      })
+      update(sessionId, {
+        sessionUpdate: "plan",
+        entries: [{ content: "Same step", status: "pending" }],
+      })
+      chunk("deduped")
+      return reply(id, { stopReason: "end_turn", usage: usage() })
+    case "plan-only":
+      update(sessionId, {
+        sessionUpdate: "plan",
+        entries: [{ content: "Only plan", status: "in_progress" }],
+      })
+      return reply(id, { stopReason: "end_turn", usage: usage() })
+    case "plan-mixed":
+      update(sessionId, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "planning" } })
+      update(sessionId, {
+        sessionUpdate: "plan",
+        entries: [{ content: "Run command", status: "in_progress", priority: "high" }],
+      })
+      chunk("before ")
+      update(sessionId, toolCall("in_progress"))
+      update(sessionId, toolCall("completed", { rawOutput: { stdout: "ok\n", stderr: "", output: "ok\n", truncated: false } }))
+      update(sessionId, {
+        sessionUpdate: "plan",
+        entries: [{ content: "Run command", status: "completed", priority: "high" }],
+      })
+      chunk("after")
+      return reply(id, { stopReason: "end_turn", usage: usage() })
+    case "usage-cached":
+      chunk("cached")
+      return reply(id, {
+        stopReason: "end_turn",
+        usage: { totalTokens: 150, inputTokens: 120, outputTokens: 30, cachedReadTokens: 80 },
+      })
     case "max-tokens":
       chunk("cut")
       return reply(id, { stopReason: "max_tokens", usage: usage() })
@@ -266,6 +425,9 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     return
   }
   const { id, method, params } = message
+  if (Array.isArray(control().unsupportedMethods) && control().unsupportedMethods.includes(method)) {
+    return fail(id, -32601, `Method not found: ${method}`)
+  }
   switch (method) {
     case "initialize":
       if (control().hangInit) return
@@ -341,7 +503,71 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       return reply(id, {})
     }
     case "_auth/status":
-      return reply(id, { authenticated: true, method: "browser-auth" })
+      return reply(id, { authenticated: control().authenticated ?? true, method: "browser-auth", domain: "console.mistral.ai" })
+    case "authenticate": {
+      if (params?.methodId === "browser-auth-delegated") {
+        if (params.action === "start") {
+          return reply(id, {
+            _meta: {
+              "browser-auth-delegated": {
+                attemptId: "att_123",
+                signInUrl: "https://auth.mistral.ai/login?attempt=att_123",
+                expiresAt: new Date(Date.now() + 300_000).toISOString(),
+              },
+            },
+          })
+        }
+        if (params.action === "complete") {
+          if (control().failAuthComplete) return fail(id, -32000, "Authentication timed out")
+          return reply(id, {})
+        }
+      }
+      return reply(id, {})
+    }
+    case "_account/read":
+      return reply(id, {
+        plan: { name: "Mistral Vibe Pro", kind: "MISTRAL_CODE" },
+        budget: { usage_percentage: 42, reset_at: "2026-12-31T00:00:00Z", payg_enabled: false },
+        status: "active",
+      })
+    case "_identity/read":
+      return reply(id, { email: "dev@example.com", name: "Dev User", organization: "Acme", workspace: "ws_1" })
+    case "_trust/status":
+      return reply(id, { status: (disk[params?.sessionId] as any)?.trusted ?? "untrusted", cwd: CWD })
+    case "_trust/decision":
+      if (disk[params?.sessionId]) (disk[params.sessionId] as any).trusted = params.decision
+      return reply(id, { status: params?.decision ?? "trusted", cwd: CWD })
+    case "_loops/list":
+      return reply(id, { loops: (disk[params?.sessionId] as any)?.loops ?? [] })
+    case "_loops/create": {
+      const target = disk[params?.sessionId] as any
+      if (target) {
+        target.loops = [...(target.loops ?? []), { id: "loop_1", prompt: params.prompt, intervalSeconds: params.intervalSeconds }]
+      }
+      return reply(id, { id: "loop_1" })
+    }
+    case "_loops/delete":
+    case "_loops/clear":
+      if (disk[params?.sessionId]) (disk[params.sessionId] as any).loops = []
+      return reply(id, {})
+    case "_logLevel/read":
+      return reply(id, { level: control().logLevel ?? "info", sessionOverride: null })
+    case "_logLevel/write":
+      return reply(id, { level: params?.level ?? "debug", sessionOverride: params?.sessionOverride ?? null })
+    case "_rewind/to": {
+      const c = live.get(params?.sessionId) ?? disk[params?.sessionId]
+      if (!c) return fail(id, -32602, `Session not found: ${params?.sessionId}`)
+      return reply(id, { rewound: true, restoreFiles: params?.restoreFiles })
+    }
+    case "logout":
+      if (control().failLogout) return fail(id, -32000, "logout failed")
+      return reply(id, {})
+    case "session/delete": {
+      const existed = live.delete(params.sessionId) || params.sessionId in disk
+      delete disk[params.sessionId]
+      save()
+      return existed ? reply(id, {}) : fail(id, -32602, `Session not found: ${params.sessionId}`)
+    }
     case "session/close":
       live.delete(params.sessionId)
       return reply(id, {})
@@ -349,8 +575,14 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       // A notification, not a request: no reply (real vibe answers -32601 when asked as a request).
       cancels.get(params.sessionId)?.()
       return
+    case "$/cancel_request": {
+      const targetSession = promptSessions.get(params?.requestId ?? params?.id)
+      if (targetSession) cancels.get(targetSession)?.()
+      return
+    }
     case "session/prompt":
-      void prompt(id, params)
+      promptSessions.set(id, params.sessionId)
+      void prompt(id, params).finally(() => promptSessions.delete(id))
       return
     default:
       return fail(id, -32601, `Method not found: ${method}`)

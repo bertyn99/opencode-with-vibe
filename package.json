@@ -29,8 +29,8 @@
     "acp"
   ],
   "devDependencies": {
-    "@ai-sdk/provider": "4.0.38",
-    "@opencode/plugin": "^2.1.0",
+    "@ai-sdk/provider": "4.0.40",
+    "@opencode/plugin": "^2.5.1",
     "@types/bun": "latest",
     "tsup": "^9.0.0",
     "typescript": "^7.0.2"

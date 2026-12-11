@@ -2,7 +2,11 @@ import { spawn, type ChildProcess } from "node:child_process"
 import {
   AcpRpcError,
   PLUGIN_VERSION,
+  type ClientCapabilities,
   type ContentBlock,
+  type ElicitationCreateRequest,
+  type ElicitationResponse,
+  type InitializeResponse,
   type JsonObject,
   type PermissionOption,
   type PermissionRequest,
@@ -21,6 +25,18 @@ export interface AcpClientOptions {
    * stdout parsing, so it may take as long as the user needs.
    */
   onPermission?: (request: PermissionRequest) => Promise<PermissionOutcome>
+  /** Capabilities advertised in `initialize`. Defaults to `{}` (no callbacks). */
+  clientCapabilities?: ClientCapabilities
+  /**
+   * Async elicitation handler (`elicitation/create`) used when `clientCapabilities.elicitation.form` is advertised.
+   */
+  onElicitation?: (request: ElicitationCreateRequest, signal: AbortSignal) => Promise<ElicitationResponse>
+  /**
+   * Async handler for client-delegated tools (`fs/*` and `terminal/*`) when advertised in `clientCapabilities`.
+   */
+  onClientTool?: (method: string, params: unknown, signal: AbortSignal) => Promise<unknown>
+  /** Receives non-`session/update` notifications from the agent (e.g. `_session/retrying`, `_config/changed`). */
+  onNotification?: (method: string, params: unknown) => void
   cwd?: string
   /** Replaces the whole argument list (tests run a fake agent through this). */
   argv?: readonly string[]
@@ -52,12 +68,15 @@ const STABLE_RUN_MS = 30_000
 export class AcpClient {
   /** Bumped on every spawn. Sessions created on an earlier generation no longer exist in the current process. */
   generation = 0
+  /** Server capabilities & metadata returned by the latest `initialize` response. */
+  serverInfo: InitializeResponse | undefined
 
   private child: ChildProcess | undefined
   private starting: Promise<void> | undefined
   private nextId = 1
   private pending = new Map<number, Pending>()
   private listeners = new Map<string, Set<UpdateListener>>()
+  private inboundControllers = new Map<string, Set<AbortController>>()
   private disposed = false
   private failures = 0
   private lastExit = 0
@@ -110,14 +129,16 @@ export class AcpClient {
     // A cancel sent before the prompt would outrun the prompt itself and the prompt would run in full.
     if (signal?.aborted) throw abortError()
     const release = this.listen(sessionId, onUpdate)
+    const requestId = this.nextId++
     const cancel = () => {
+      this.abortInbound(sessionId)
       this.notify("session/cancel", { sessionId })
       // Standard ACP cancel, honored since vibe-acp 3.2.1; the notification above covers older builds.
-      if (this.running) void this.send("$/cancel_request", { sessionId }).catch(() => {})
+      if (this.running) this.notify("$/cancel_request", { requestId })
     }
     signal?.addEventListener("abort", cancel, { once: true })
     try {
-      return await this.send<PromptResult>("session/prompt", { sessionId, prompt }, undefined, onSent)
+      return await this.send<PromptResult>("session/prompt", { sessionId, prompt }, undefined, onSent, requestId)
     } finally {
       signal?.removeEventListener("abort", cancel)
       release()
@@ -126,6 +147,7 @@ export class AcpClient {
 
   /** Standard ACP `session/delete` (vibe-acp 3.2.1+): deletes the Vibe-side conversation. */
   async deleteSession(sessionId: string): Promise<void> {
+    this.abortInbound(sessionId)
     await this.request("session/delete", { sessionId })
   }
 
@@ -235,16 +257,16 @@ export class AcpClient {
       // Writing before the OS confirmed the spawn would mask "executable not found" as "not running".
       await Promise.race([new Promise<void>((resolve) => child.once("spawn", () => resolve())), failed, timeout])
       if (this.disposed) throw new Error("vibe ACP client is disposed")
-      await Promise.race([
-        this.send("initialize", {
+      const init = await Promise.race([
+        this.send<InitializeResponse>("initialize", {
           protocolVersion: 1,
-          // No fs or terminal capabilities: vibe runs its own tools and never calls back for them.
-          clientCapabilities: {},
+          clientCapabilities: (this.options.clientCapabilities ?? {}) as JsonObject,
           clientInfo: { name: "opencode-with-vibe", version: PLUGIN_VERSION },
         }),
         failed,
         timeout,
       ])
+      this.serverInfo = init
     } catch (error) {
       // Detach first so the exit handler does not count this failure twice.
       if (this.child === child) this.child = undefined
@@ -259,8 +281,7 @@ export class AcpClient {
     this.failures = 0
   }
 
-  private send<T>(method: string, params: JsonObject, signal?: AbortSignal, onSent?: () => void): Promise<T> {
-    const id = this.nextId++
+  private send<T>(method: string, params: JsonObject, signal?: AbortSignal, onSent?: () => void, id = this.nextId++): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       if (signal?.aborted) return reject(abortError())
       const onAbort = () => {
@@ -309,9 +330,16 @@ export class AcpClient {
     const { id, method } = message as { id?: number | string; method?: string }
     if (method !== undefined && id !== undefined) return this.handleRequest(id, method, message.params)
     if (method !== undefined) {
-      if (method === "session/update") this.route(message.params as { sessionId?: string; update?: SessionUpdate })
-      // Vibe extension notifications (`_session/retrying`, `_config/changed`, ...): no handler, but logged in debug mode.
-      else if (method.startsWith("_")) this.options.debug?.("notify", { method, params: message.params })
+      if (method === "session/update") {
+        this.route(message.params as { sessionId?: string; update?: SessionUpdate })
+      } else {
+        this.options.debug?.("notify", { method, params: message.params })
+        try {
+          this.options.onNotification?.(method, message.params)
+        } catch (error) {
+          this.options.debug?.("notification-error", String(error))
+        }
+      }
       return
     }
     if (typeof id !== "number") return
@@ -325,6 +353,11 @@ export class AcpClient {
 
   private route(params: { sessionId?: string; update?: SessionUpdate } | undefined) {
     if (!params?.sessionId || !params.update) return
+    try {
+      this.options.onUpdate?.(params.sessionId, params.update)
+    } catch (error) {
+      this.options.debug?.("listener-error", String(error))
+    }
     for (const listener of this.listeners.get(params.sessionId) ?? []) {
       try {
         listener(params.update)
@@ -347,11 +380,77 @@ export class AcpClient {
       }
       return
     }
+    if (method === "elicitation/create" && this.options.onElicitation) {
+      const request = params as ElicitationCreateRequest
+      void this.runInbound(request.sessionId, (signal) => this.options.onElicitation!(request, signal)).then(
+        (result) => this.write({ jsonrpc: "2.0", id, result: result as unknown as JsonObject }),
+        (error) => {
+          const code = error instanceof AcpRpcError ? error.code : -32603
+          const msg = error instanceof Error ? error.message : String(error)
+          this.write({ jsonrpc: "2.0", id, error: { code, message: msg } })
+        },
+      )
+      return
+    }
+    if (
+      (method === "fs/read_text_file" ||
+        method === "fs/write_text_file" ||
+        method === "terminal/create" ||
+        method === "terminal/output" ||
+        method === "terminal/wait_for_exit" ||
+        method === "terminal/kill" ||
+        method === "terminal/release") &&
+      this.options.onClientTool
+    ) {
+      const sessionId = (params as { sessionId?: string } | undefined)?.sessionId
+      void this.runInbound(sessionId, (signal) => this.options.onClientTool!(method, params, signal)).then(
+        (result) => this.write({ jsonrpc: "2.0", id, result: (result ?? {}) as JsonObject }),
+        (error) => {
+          const code = error instanceof AcpRpcError ? error.code : -32603
+          const msg = error instanceof Error ? error.message : String(error)
+          this.write({ jsonrpc: "2.0", id, error: { code, message: msg } })
+        },
+      )
+      return
+    }
     // vibe-acp never needs client-side fs/terminal when those capabilities are not advertised.
     this.write({ jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } })
   }
 
+  private async runInbound<T>(sessionId: string | undefined, fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const key = sessionId ?? "__global__"
+    const controller = new AbortController()
+    let set = this.inboundControllers.get(key)
+    if (!set) {
+      set = new Set()
+      this.inboundControllers.set(key, set)
+    }
+    set.add(controller)
+    try {
+      return await fn(controller.signal)
+    } finally {
+      set.delete(controller)
+      if (set.size === 0 && this.inboundControllers.get(key) === set) {
+        this.inboundControllers.delete(key)
+      }
+    }
+  }
+
+  private abortInbound(sessionId?: string) {
+    if (sessionId !== undefined) {
+      const set = this.inboundControllers.get(sessionId)
+      if (!set) return
+      for (const controller of [...set]) controller.abort()
+      return
+    }
+    for (const set of this.inboundControllers.values()) {
+      for (const controller of [...set]) controller.abort()
+    }
+  }
+
   private rejectAll(error: Error) {
+    this.serverInfo = undefined
+    this.abortInbound()
     const pending = [...this.pending.values()]
     this.pending.clear()
     for (const item of pending) item.reject(error)

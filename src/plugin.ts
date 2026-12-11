@@ -1,9 +1,17 @@
 import type { Plugin, PluginOptions } from "@opencode/plugin"
+import { buildClientCapabilities } from "./acp/capabilities"
 import { AcpClient, choosePermission, type AcpClientOptions, type PermissionOutcome } from "./acp/client"
-import { AcpRpcError, AUTH_CHECK_RETRYABLE_CODE, type AcpMcpServer, type PermissionRequest } from "./acp/types"
+import { AcpRpcError, AUTH_CHECK_RETRYABLE_CODE, AUTH_REQUIRED_CODE, type AcpMcpServer, type PermissionRequest } from "./acp/types"
+import { AgentModeBridge, type VibeMode } from "./bridges/agent-mode"
+import { registerAuthIntegration, type AuthIntegrationHandle } from "./bridges/auth"
+import { ClientIoBridge } from "./bridges/client-io"
+import { registerVibeCommands } from "./bridges/commands"
+import { handleNativeCompaction } from "./bridges/compaction"
+import { ElicitationBridge } from "./bridges/elicitation"
+import { RewindBridge } from "./bridges/rewind"
 import { createCatalog, discoverOnce, readCatalog, serializeCatalog } from "./catalog"
 import { readCatalogueLimits, readHiddenModels } from "./home-catalog"
-import { KIND_HEADER, PROVIDER_ID as MODEL_PROVIDER, SESSION_HEADER, VibeLanguageModel } from "./model"
+import { AGENT_HEADER, KIND_HEADER, PROVIDER_ID as MODEL_PROVIDER, SESSION_HEADER, VibeLanguageModel } from "./model"
 import { DEFAULT_CATALOG, PROVIDER_ID, PROVIDER_NAME, PROVIDER_PACKAGE, toModel, type CatalogModel } from "./models"
 import { probeCatalog, disambiguateNames } from "./probe"
 import { cpSync, existsSync, mkdtempSync, rmSync, statSync } from "node:fs"
@@ -83,18 +91,44 @@ export interface VibeOptions {
   probeHome?: string
   /** Log ACP traffic, extension notifications and internal decisions to stderr (prefixed `[opencode-with-vibe]`). */
   debug?: boolean
+  /** Enable ACP `elicitation/create` -> OpenCode `session.form` bridge (`ask_user_question`). Default: true. */
+  elicitation?: boolean
+  /** Intercept OpenCode compaction with Vibe's in-place `/compact`. Default: true. */
+  nativeCompaction?: boolean
+  /** Map OpenCode agent switches (`plan` -> `ask`, `build` -> default mode). Default: true. */
+  syncAgentMode?: boolean
+  /** Custom OpenCode agent ID -> Vibe approval policy overrides. */
+  agentModeMap?: Record<string, VibeMode>
+  /** Opt-in client-delegated filesystem/terminal execution (trades off Vibe's built-in shell policy). Default: false. */
+  delegateTools?: { fs?: boolean; terminal?: boolean }
 }
+
+const VALID_MODES = new Set<VibeMode>(["ask", "accept-edits", "smart-approve", "auto-approve"])
 
 export function readOptions(raw: PluginOptions | undefined): VibeOptions {
   const options = raw as VibeOptions | undefined
-  return {
+  const agentModeMap =
+    options?.agentModeMap && typeof options.agentModeMap === "object"
+      ? Object.fromEntries(
+          Object.entries(options.agentModeMap).filter((entry): entry is [string, VibeMode] => VALID_MODES.has(entry[1])),
+        )
+      : undefined
+  const result: VibeOptions = {
     permission: options?.permission === "deny" || options?.permission === "ask" ? options.permission : "allow",
-    command: typeof options?.command === "string" ? options.command : undefined,
-    probeHome: typeof options?.probeHome === "string" ? options.probeHome : undefined,
     debug: options?.debug === true,
-    mode: typeof options?.mode === "string" ? options.mode : undefined,
-    titleModel: typeof options?.titleModel === "string" ? options.titleModel : undefined,
   }
+  if (typeof options?.command === "string") result.command = options.command
+  if (typeof options?.probeHome === "string") result.probeHome = options.probeHome
+  if (typeof options?.mode === "string") result.mode = options.mode
+  if (typeof options?.titleModel === "string") result.titleModel = options.titleModel
+  if (typeof options?.elicitation === "boolean") result.elicitation = options.elicitation
+  if (typeof options?.nativeCompaction === "boolean") result.nativeCompaction = options.nativeCompaction
+  if (typeof options?.syncAgentMode === "boolean") result.syncAgentMode = options.syncAgentMode
+  if (agentModeMap) result.agentModeMap = agentModeMap
+  if (options?.delegateTools && typeof options.delegateTools === "object") {
+    result.delegateTools = { fs: options.delegateTools.fs === true, terminal: options.delegateTools.terminal === true }
+  }
+  return result
 }
 
 /**
@@ -139,15 +173,23 @@ export interface PluginDependencies {
   createClient?: (options: AcpClientOptions) => AcpClient
 }
 
+const RETRYABLE_MESSAGE =
+  /^vibe (?:could not verify your sign-in right now|could not confirm the earlier conversation|plugin was reloading|plugin is not active)/
+
 /**
  * OpenCode retry policy: pre-delivery retryable failures (resume unverified, sign-in not checkable right now)
  * sent nothing to the model, so a bounded retry is safe; everything else must not replay (side effects).
+ * OpenCode's `retry` hook receives `SessionError.Error` (a plain serialized `{ type, message }` struct), so
+ * we match both raw `Error` instances (unit tests) and the serialized `type` / `message` fields.
  */
 export function retryDecision(error: unknown, attempt: number): { retry: true; delay: number } | { retry: false } {
+  const err = error as { name?: unknown; type?: unknown; message?: unknown } | null
   const retryable =
     error instanceof VibeRetryableError ||
     (error instanceof AcpRpcError && error.code === AUTH_CHECK_RETRYABLE_CODE) ||
-    (error as { name?: unknown } | null)?.name === "VibeRetryableError"
+    err?.name === "VibeRetryableError" ||
+    err?.type === "VibeRetryableError" ||
+    (typeof err?.message === "string" && RETRYABLE_MESSAGE.test(err.message))
   return retryable && attempt <= 2 ? { retry: true, delay: 2000 } : { retry: false }
 }
 
@@ -168,9 +210,10 @@ export function createPlugin(dependencies: PluginDependencies = {}): VibePlugin 
       // on session/new and session/resume since vibe-acp 3.2 — so Vibe can call the same servers OpenCode would.
       // Best-effort: a listing failure never blocks startup.
       const mcpServers: AcpMcpServer[] = []
+      let mcpRegistration: { dispose: () => Promise<void> } | undefined
       try {
-        await ctx.mcp.transform((editor) => {
-          mcpServers.push(...toAcpMcpServers(editor.list() as unknown as (readonly [string, McpServerLike])[]))
+        mcpRegistration = await ctx.mcp.transform((editor) => {
+          mcpServers.splice(0, mcpServers.length, ...toAcpMcpServers(editor.list() as unknown as (readonly [string, McpServerLike])[]))
         })
       } catch {
         // sessions are created without extra MCP servers
@@ -202,16 +245,81 @@ export function createPlugin(dependencies: PluginDependencies = {}): VibePlugin 
               }
             }
           : undefined
+      let sessions!: VibeSessions
+      const agentMode = new AgentModeBridge({
+        enabled: options.syncAgentMode,
+        defaultMode: VALID_MODES.has(options.mode as VibeMode) ? (options.mode as VibeMode) : undefined,
+        agentModeMap: options.agentModeMap,
+        debug,
+      })
+      const elicitation =
+        options.elicitation !== false && ctx.session.form
+          ? new ElicitationBridge(ctx.session as { form: NonNullable<typeof ctx.session.form> }, (acpId) =>
+              sessions.opencodeSessionFor(acpId), debug)
+          : undefined
+      const clientIo =
+        options.delegateTools?.fs || options.delegateTools?.terminal
+          ? new ClientIoBridge({
+              fs: options.delegateTools.fs,
+              terminal: options.delegateTools.terminal,
+              defaultCwd: cwd,
+              debug,
+            })
+          : undefined
+
+      let disposed = false
+
+      let configRefreshTimer: ReturnType<typeof setTimeout> | undefined
+      const refreshCatalog = async () => {
+        if (disposed) return
+        const models = await probeCatalog(probeClient, cwd, debug)
+        if (!models || disposed) return
+        await catalog.update(withLimit(disambiguateNames(models)), { authoritative: mirrored !== undefined })
+      }
+      const scheduleCatalogRefresh = () => {
+        if (disposed) return
+        clearTimeout(configRefreshTimer)
+        configRefreshTimer = setTimeout(() => {
+          void refreshCatalog().catch((error) => debug?.("config refresh failed", String(error)))
+        }, 250)
+        configRefreshTimer.unref?.()
+      }
+
+      const retryingBySession = new Map<string, { category?: string; detail?: string }>()
       const client = createClient({
         command,
         permission: options.permission === "ask" ? "allow" : options.permission,
         onPermission,
+        clientCapabilities: buildClientCapabilities({
+          elicitation: elicitation !== undefined,
+          auth: true,
+          delegateTools: options.delegateTools,
+        }),
+        onElicitation: elicitation ? (req, signal) => elicitation.handle(req, signal) : undefined,
+        onClientTool: clientIo ? (method, params, signal) => clientIo.handle(method, params, signal) : undefined,
+        onUpdate: (acpSessionId) => {
+          const ocId = sessions.opencodeSessionFor(acpSessionId)
+          if (ocId) retryingBySession.delete(ocId)
+        },
+        onNotification: (method, params) => {
+          if (method === "_session/retrying") {
+            const payload = params as { sessionId?: string; category?: string; detail?: string } | undefined
+            if (payload?.sessionId) {
+              const ocId = sessions.opencodeSessionFor(payload.sessionId)
+              if (ocId) retryingBySession.set(ocId, { category: payload.category, detail: payload.detail })
+            }
+            debug?.("vibe retrying", params)
+          } else if (method === "_config/changed") {
+            scheduleCatalogRefresh()
+          }
+        },
         cwd,
         debug,
       })
       const probeClient = createClient({
         command,
         permission: options.permission === "ask" ? "allow" : options.permission,
+        clientCapabilities: buildClientCapabilities(),
         cwd,
         env: { ...process.env, VIBE_HOME: probeHome },
         debug,
@@ -220,14 +328,15 @@ export function createPlugin(dependencies: PluginDependencies = {}): VibePlugin 
       // Vibe's model catalogue cache (mirrored with the home) states each model's real window and compaction
       // threshold — the number the Vibe CLI shows context use against. Applying it at startup replaces
       // placeholder sizes (and values learned from an older Vibe routing) before the picker is ever built.
-      const limits = readCatalogueLimits(probeHome)
-      const hidden = new Set(readHiddenModels(probeHome) ?? [])
-      const withLimit = (models: CatalogModel[]): CatalogModel[] =>
-        models.map((model) => ({
+      const withLimit = (models: CatalogModel[]): CatalogModel[] => {
+        const limits = readCatalogueLimits(probeHome)
+        const hidden = new Set(readHiddenModels(probeHome) ?? [])
+        return models.map((model) => ({
           ...model,
           ...(limits?.has(model.id) ? { context: limits.get(model.id) } : {}),
           ...(hidden.has(model.id) ? { hidden: true } : {}),
         }))
+      }
       const catalog = createCatalog(
         withLimit(disambiguateNames(readCatalog(await ctx.storage.get(CATALOG_KEY)) ?? [...DEFAULT_CATALOG])),
         async (next) => {
@@ -237,7 +346,7 @@ export function createPlugin(dependencies: PluginDependencies = {}): VibePlugin 
         debug,
       )
 
-      const sessions = new VibeSessions(
+      sessions = new VibeSessions(
         client,
         {
           get: (key) => ctx.storage.get(key),
@@ -249,6 +358,7 @@ export function createPlugin(dependencies: PluginDependencies = {}): VibePlugin 
           mcpServers,
           debug,
           mode: options.mode,
+          resolveInitialMode: (sessionID, headerAgent) => agentMode.initialModeFor(sessionID, headerAgent),
           catalog: catalog.find,
           // Looks up which thinking levels each model offers, once, without sending any prompt. Duplicate display
           // names (the free and paid GLM 5.3 Flash are both "GLM 5.3 Flash (Mistral Hosted)") get distinct names so
@@ -258,13 +368,14 @@ export function createPlugin(dependencies: PluginDependencies = {}): VibePlugin 
               const models = await probeCatalog(probeClient, cwd, debug)
               return models ? withLimit(disambiguateNames(models)) : models
             },
-            catalog.update,
+            (models) => catalog.update(models, { authoritative: mirrored !== undefined }),
             debug,
           ),
         },
       )
 
-      let disposed = false
+      const rewind = new RewindBridge(client, sessions, debug)
+      let authHandle: AuthIntegrationHandle | undefined
 
       // Forward OpenCode session deletions to Vibe (ACP `session/delete`, vibe-acp 3.2.1+), so the
       // Vibe-side conversation does not linger after the OpenCode session is gone.
@@ -272,13 +383,41 @@ export function createPlugin(dependencies: PluginDependencies = {}): VibePlugin 
       void (async () => {
         try {
           for await (const event of ctx.event.subscribe({
-            types: ["session.deleted", "session.forked", "session.renamed"],
+            types: [
+              "session.deleted",
+              "session.forked",
+              "session.renamed",
+              "session.agent.selected",
+              "session.revert.committed",
+              "form.replied",
+              "form.cancelled",
+            ],
             signal: events.signal,
           })) {
             if (event.location && event.location.directory !== cwd) continue
-            if (event.type === "session.deleted") await sessions.forget(event.data.sessionID).catch(() => {})
-            else if (event.type === "session.forked") await sessions.fork(event.data.sessionID, event.data.parentID).catch(() => {})
-            else if (event.type === "session.renamed") await sessions.rename(event.data.sessionID, event.data.title).catch(() => {})
+            if (event.type === "session.deleted") {
+              retryingBySession.delete(event.data.sessionID)
+              agentMode.clearSession(event.data.sessionID)
+              const acpId = await sessions.forget(event.data.sessionID).catch(() => undefined)
+              if (acpId) clientIo?.disposeSession(acpId)
+            } else if (event.type === "session.forked") {
+              await sessions.fork(event.data.sessionID, event.data.parentID).catch(() => {})
+            } else if (event.type === "session.renamed") {
+              await sessions.rename(event.data.sessionID, event.data.title).catch(() => {})
+            } else if (event.type === "session.agent.selected") {
+              await agentMode
+                .onAgentSelected(event.data.sessionID, event.data.agent, (id, m) => sessions.setMode(id, m))
+                .catch(() => {})
+            } else if (event.type === "session.revert.committed") {
+              const data = event.data as { sessionID?: string; to?: string }
+              if (data.sessionID && data.to) {
+                await rewind.onRevertCommitted(data.sessionID, data.to).catch(() => {})
+              }
+            } else if (event.type === "form.replied") {
+              elicitation?.onFormReplied(event.data as { id?: string; answer?: Record<string, unknown> })
+            } else if (event.type === "form.cancelled") {
+              elicitation?.onFormCancelled(event.data as { id?: string })
+            }
           }
         } catch {
           // the event stream ends on dispose
@@ -286,7 +425,20 @@ export function createPlugin(dependencies: PluginDependencies = {}): VibePlugin 
       })()
 
       const runtime: Runtime = {
-        run: (request) => sessions.run(request),
+        run: async (request) => {
+          try {
+            const outcome = await sessions.run(request)
+            void authHandle?.clearStatus()
+            return outcome
+          } catch (error) {
+            if (error instanceof AcpRpcError && error.code === AUTH_REQUIRED_CODE) {
+              void authHandle?.reportAuthRequired(error.message)
+            }
+            throw error
+          } finally {
+            if (request.sessionID) retryingBySession.delete(request.sessionID)
+          }
+        },
         model: catalog.find,
         // The context window comes from `usage_update.size`; `toModel` reads it back on the next provider reload.
         learn: (modelId, context) => catalog.learn(modelId, context),
@@ -294,7 +446,10 @@ export function createPlugin(dependencies: PluginDependencies = {}): VibePlugin 
         dispose: async () => {
           if (disposed) return
           disposed = true
+          clearTimeout(configRefreshTimer)
           events.abort()
+          elicitation?.dispose()
+          clientIo?.dispose()
           sessions.dispose()
           await Promise.allSettled([client.dispose(), probeClient.dispose()])
           if (ownedProbeHome) rmSync(ownedProbeHome, { recursive: true, force: true })
@@ -304,13 +459,25 @@ export function createPlugin(dependencies: PluginDependencies = {}): VibePlugin 
       const key = runtimeKey(PLUGIN_ID, cwd)
       const release = install(key, runtime)
 
+      const noopRegistration = { dispose: async () => {} }
+      const optionalRegistration = async (label: string, register: () => Promise<{ dispose: () => Promise<void> }>) => {
+        try {
+          return await register()
+        } catch (error) {
+          debug?.(`${label} registration failed`, String(error))
+          return noopRegistration
+        }
+      }
+
       const registrations = await Promise.all([
         ctx.provider.transform((editor) => {
           editor.add({
             info: {
               id: PROVIDER_ID,
               name: PROVIDER_NAME,
-              activation: "auto",
+              // Vibe manages its own credentials via vibe-acp (~/.vibe/), so it stays enabled
+              // even before/without an OpenCode-stored credential for the `vibe` integration.
+              activation: "enabled",
               package: PROVIDER_PACKAGE,
             } as Parameters<typeof editor.add>[0]["info"],
             models: catalog.current().map(toModel),
@@ -339,12 +506,33 @@ export function createPlugin(dependencies: PluginDependencies = {}): VibePlugin 
             // (session/model-request.ts); repeating it here is a harmless fallback should that ever change.
             event.headers[KIND_HEADER] = event.kind
             event.headers[SESSION_HEADER] = event.sessionID
+            if ("agent" in event && typeof (event as { agent?: unknown }).agent === "string") {
+              event.headers[AGENT_HEADER] = (event as { agent: string }).agent
+            }
           },
           { providerID: MODEL_PROVIDER },
         ),
         // Replaying a failed step would repeat Vibe's side effects (file writes, commands) and permanent auth
         // errors — but a pre-delivery retryable failure (resume unverified, sign-in not checkable right now)
         // sent nothing to the model, so a bounded retry is safe.
+        optionalRegistration("prompt hook", () =>
+          ctx.session.hook("prompt", (event) => {
+            sessions.notePromptMessage(event.sessionID, event.messageID)
+          }),
+        ),
+        ...(options.nativeCompaction !== false
+          ? [
+              optionalRegistration("compaction hook", () =>
+                ctx.session.hook(
+                  "compaction",
+                  async (event) => {
+                    await handleNativeCompaction(event, sessions, debug)
+                  },
+                  { providerID: PROVIDER_ID },
+                ),
+              ),
+            ]
+          : []),
         ctx.session.hook(
           "retry",
           (event) => {
@@ -364,53 +552,43 @@ export function createPlugin(dependencies: PluginDependencies = {}): VibePlugin 
               ),
             ]
           : []),
-        // Slash commands: `/vibe-logout` (ACP `logout`, vibe-acp 3.2.1+), `/vibe-status`, `/vibe-mode`.
+        optionalRegistration("auth integration", async () => {
+          authHandle = await registerAuthIntegration({
+            ctx,
+            client,
+            debug,
+            onAuthenticated: refreshCatalog,
+          })
+          return authHandle
+        }),
+        // Slash commands: `/vibe-logout`, `/vibe-status`, `/vibe-mode`, `/vibe-usage`, `/vibe-whoami`, `/vibe-reload`, `/vibe-trust`, `/vibe-mcp`, `/vibe-loops`, `/vibe-loglevel`.
         ctx.command?.transform((editor) => {
-          editor.add({
-            name: "vibe-logout",
-            description: "Sign Mistral Vibe out (clears its stored credentials)",
-            execute: async () => {
-              await client.logout()
+          registerVibeCommands(editor, {
+            client,
+            sessions,
+            agentMode,
+            synthetic: async (input) => {
+              await ctx.session.synthetic(input as never)
             },
-          })
-          editor.add({
-            name: "vibe-status",
-            description: "Show Mistral Vibe sign-in status via ACP `_auth/status`",
-            execute: async (input) => {
-              const status = await client.request("_auth/status", {}).catch((error: unknown) => ({ error: String(error) }))
-              await ctx.session.synthetic({
-                sessionID: input.sessionID,
-                text: `vibe status: ${JSON.stringify(status)}`,
-                resume: false,
-              } as never)
+            onReload: refreshCatalog,
+            onLogout: async () => {
+              await authHandle?.clearStatus()
             },
-          })
-          editor.add({
-            name: "vibe-mode",
-            description: "Show or set the Vibe session mode (ask | accept-edits | smart-approve | auto-approve)",
-            execute: async (input) => {
-              const text = typeof input.prompt === "string" ? input.prompt : JSON.stringify(input.prompt)
-              const match = /(ask|accept-edits|smart-approve|auto-approve)/.exec(text)
-              let reply: string
-              if (match) {
-                const mode = match[1]!
-                const applied = await sessions.setMode(input.sessionID, mode).catch(() => undefined)
-                reply = applied ? `vibe mode set to ${applied}` : "no vibe conversation for this session yet"
-              } else {
-                reply = "usage: /vibe-mode <ask|accept-edits|smart-approve|auto-approve>"
-              }
-              await ctx.session.synthetic({ sessionID: input.sessionID, text: reply, resume: false } as never)
-            },
+            retryingFor: (sessionID) => retryingBySession.get(sessionID),
           })
         }) ?? Promise.resolve({ dispose: async () => {} }),
       ]).catch(async (error) => {
         // A failed setup must not leave a live runtime (and its vibe-acp process) behind.
+        await mcpRegistration?.dispose().catch(() => {})
         await release()
         throw error
       })
 
       return async () => {
-        await Promise.all(registrations.map((registration) => registration.dispose().catch(() => {})))
+        await Promise.all([
+          ...(mcpRegistration ? [mcpRegistration.dispose().catch(() => {})] : []),
+          ...registrations.map((registration) => registration.dispose().catch(() => {})),
+        ])
         await release()
       }
     },

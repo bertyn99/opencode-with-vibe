@@ -26,11 +26,13 @@ import {
 import { finishPart, UpdateConverter } from "./convert"
 import { PROVIDER_ID as CATALOG_PROVIDER_ID, requestedLevel, THOUGHT_LEVEL_KEY, type CatalogModel } from "./models"
 import { userContent } from "./sync/render"
-import type { RunOutcome, RunRequest } from "./sessions"
+import { VibeRetryableError, type RunOutcome, type RunRequest } from "./sessions"
 
 export const PROVIDER_ID = CATALOG_PROVIDER_ID
 /** Set by the `model.request` hook in plugin.ts. */
 export const KIND_HEADER = "x-opencode-with-vibe-kind"
+/** Set by the `model.request` hook in plugin.ts when an OpenCode agent is active. */
+export const AGENT_HEADER = "x-opencode-with-vibe-agent"
 /** Set by OpenCode itself on every request. */
 export const SESSION_HEADER = "x-opencode-session-id"
 
@@ -177,6 +179,7 @@ export class VibeLanguageModel implements LanguageModelV3 {
               primary,
               modelId: this.modelId,
               thoughtLevel: thinking.level,
+              headerAgent: headers[AGENT_HEADER],
               prompt: options.prompt,
               signal,
               onUpdate: (update) => emit(converter.push(update)),
@@ -220,7 +223,7 @@ export function friendlyError(error: unknown): Error {
     return new Error(`vibe refused the sign-in or API key: run \`vibe\` once in a terminal to sign in again. (${message})`)
   }
   if (error instanceof AcpRpcError && error.code === AUTH_CHECK_RETRYABLE_CODE) {
-    return new Error(`vibe could not verify your sign-in right now; the request can be retried. (${message})`)
+    return new VibeRetryableError(`vibe could not verify your sign-in right now; the request can be retried. (${message})`)
   }
   if (error instanceof AcpRpcError) {
     const data = (error.data ?? {}) as Record<string, unknown>

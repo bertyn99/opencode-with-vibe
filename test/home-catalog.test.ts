@@ -13,8 +13,10 @@ describe("compaction threshold", () => {
     expect(compactionThreshold(262_144)).toBe(202_144)
   })
 
-  test("small windows clamp at the 10k floor", () => {
-    expect(compactionThreshold(40_000)).toBe(10_000)
+  test("small windows clamp to Vibe's threshold_bounds minimum", () => {
+    expect(compactionThreshold(64_000)).toBe(32_000)
+    expect(compactionThreshold(40_000)).toBe(20_000)
+    expect(compactionThreshold(16_000)).toBe(10_000)
   })
 
   test("nonsense windows yield no limit", () => {

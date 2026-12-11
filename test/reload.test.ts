@@ -3,93 +3,20 @@
 // generation must still reach the live runtime, and reloads must never leave two vibe processes behind.
 import { afterEach, describe, expect, test } from "bun:test"
 import type { Plugin } from "@opencode/plugin"
-import type { LanguageModelV3 } from "@ai-sdk/provider"
 import { createPlugin } from "../src/plugin"
 import { install, peek, resolve, runtimeKey, type Runtime } from "../src/runtime"
 import { VibeRetryableError } from "../src/sessions"
 import { assistant, fakeClient, fakeEnv, methods, primaryHeaders, received, run, user, type FakeEnv } from "./helpers"
-import type { AcpClient } from "../src/acp/client"
+import { createHost, type FakeOpenCode } from "./support/fake-opencode"
 
 type Ctx = Parameters<Plugin.Plugin["setup"]>[0]
-
-/** Just enough of OpenCode: plugin hooks, and the never-invalidated SDK / language-model caches of core/src/aisdk.ts. */
-class FakeOpenCode {
-  private sdkHooks = new Set<(event: { sdk?: any }) => void>()
-  private sdk: { languageModel(id: string): LanguageModelV3 } | undefined
-  private languages = new Map<string, LanguageModelV3>()
-  readonly store = new Map<string, unknown>()
-  readonly clients: AcpClient[] = []
-  private cleanups: (() => Promise<void>)[] = []
-
-  constructor(
-    readonly env: FakeEnv,
-    readonly directory: string,
-  ) {}
-
-  private ctx(): Ctx {
-    return {
-      options: {},
-      location: { directory: this.directory },
-      storage: {
-        get: async (key: string) => this.store.get(key),
-        set: async (key: string, value: unknown) => void this.store.set(key, structuredClone(value)),
-        remove: async (key: string) => void this.store.delete(key),
-      },
-      provider: { transform: async () => ({ dispose: async () => {} }), reload: async () => {} },
-      mcp: { transform: async () => ({ dispose: async () => {} }), list: async () => ({ data: [] }), reload: async () => {} },
-      event: { subscribe: () => (async function* () {})() },
-      command: { transform: async () => ({ dispose: async () => {} }), list: async () => [], reload: async () => {} },
-      aisdk: {
-        hook: async (_name: string, callback: (event: { sdk?: any }) => void) => {
-          this.sdkHooks.add(callback)
-          return { dispose: async () => void this.sdkHooks.delete(callback) }
-        },
-      },
-      session: { hook: async () => ({ dispose: async () => {} }) },
-    } as unknown as Ctx
-  }
-
-  /** Runs one plugin generation's setup. Returns its cleanup, which is also remembered for test teardown. */
-  async load(): Promise<() => Promise<void>> {
-    const plugin = createPlugin({
-      createClient: (options) => {
-        const client = fakeClient(this.env, { cwd: options.cwd, backoffMs: 1 })
-        this.clients.push(client)
-        return client
-      },
-    })
-    const cleanup = (await plugin.setup(this.ctx())) as () => Promise<void>
-    this.cleanups.push(cleanup)
-    return cleanup
-  }
-
-  /** Like core/src/aisdk.ts `language()`: the SDK and each language model are created once and kept forever. */
-  model(id: string): LanguageModelV3 {
-    if (!this.sdk) {
-      const event: { sdk?: any } = {}
-      for (const hook of this.sdkHooks) hook(event)
-      this.sdk = event.sdk
-    }
-    let language = this.languages.get(id)
-    if (!language) {
-      language = this.sdk!.languageModel(id)
-      this.languages.set(id, language)
-    }
-    return language
-  }
-
-  async teardown() {
-    await Promise.all(this.cleanups.splice(0).map((cleanup) => cleanup().catch(() => {})))
-    await Promise.all(this.clients.map((client) => client.dispose()))
-  }
-}
 
 const hosts: FakeOpenCode[] = []
 afterEach(async () => {
   await Promise.all(hosts.splice(0).map((host) => host.teardown()))
 })
 function host(env = fakeEnv()) {
-  const created = new FakeOpenCode(env, env.dir)
+  const created = createHost({}, env)
   hosts.push(created)
   return created
 }

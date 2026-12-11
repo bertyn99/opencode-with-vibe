@@ -66,7 +66,7 @@ describe("AcpClient", () => {
     expect(error.code).toBe(-32000)
   })
 
-  test("aborting sends session/cancel as a notification and resolves with the agent's cancelled result", async () => {
+  test("aborting sends session/cancel and $/cancel_request as notifications and resolves with the agent's cancelled result", async () => {
     const env = fakeEnv()
     const abort = new AbortController()
     setTimeout(() => abort.abort(), 150)
@@ -76,6 +76,17 @@ describe("AcpClient", () => {
     // a notification has no id; as a request vibe-acp answers -32601
     expect(methods(env, "session/cancel")).toHaveLength(1)
     expect(methods(env, "session/cancel")[0]!.id).toBeUndefined()
+    const promptId = methods(env, "session/prompt")[0]!.id
+    expect(methods(env, "$/cancel_request")).toHaveLength(1)
+    expect(methods(env, "$/cancel_request")[0]!.id).toBeUndefined()
+    expect(methods(env, "$/cancel_request")[0]!.params).toEqual({ requestId: promptId })
+  })
+
+  test("onUpdate tap sees routed session updates", async () => {
+    const env = fakeEnv()
+    const seen: string[] = []
+    await promptText(make(env, { onUpdate: (sessionId, update) => seen.push(`${sessionId}:${update.sessionUpdate}`) }), "hello")
+    expect(seen.some((entry) => entry.endsWith(":agent_message_chunk"))).toBe(true)
   })
 
   test("an already-aborted signal never sends the prompt", async () => {

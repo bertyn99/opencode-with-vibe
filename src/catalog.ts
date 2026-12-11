@@ -107,12 +107,14 @@ export function readCatalog(value: unknown): CatalogModel[] | undefined {
     if (!item || typeof item !== "object" || typeof item.id !== "string" || typeof item.name !== "string") return []
     const thinking = readThinking(item.thinking)
     const context = (item as { context?: unknown }).context
+    const stale = (item as { stale?: unknown }).stale === true
     return [
       {
         id: item.id,
         name: item.name,
         ...(thinking ? { thinking } : {}),
         ...(typeof context === "number" && Number.isFinite(context) && context > 0 ? { context } : {}),
+        ...(stale ? { stale: true } : {}),
       },
     ]
   })

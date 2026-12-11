@@ -35,6 +35,8 @@ export interface RunRequest {
   modelId: string
   /** Thinking level from the selected variant, already checked against the catalog. Unset: the model's default. */
   thoughtLevel?: string
+  /** OpenCode agent active for this request (used to initialize Vibe approval policy on first turn). */
+  headerAgent?: string
   prompt: LanguageModelV3Prompt
   signal: AbortSignal
   onUpdate: (update: SessionUpdate) => void
@@ -55,10 +57,12 @@ export interface RunOutcome {
 
 export interface SessionsOptions {
   cwd: string
-  /** HTTP MCP servers passed to vibe-acp on `session/new` and `session/resume` (vibe-acp 3.2+ accepts them). */
+  /** MCP servers (HTTP and stdio) passed to vibe-acp on `session/new` and `session/resume` (vibe-acp 3.2+ accepts them). */
   mcpServers?: AcpMcpServer[]
   /** Default Vibe session mode applied on new and resumed conversations (ask | accept-edits | smart-approve | auto-approve). */
   mode?: string
+  /** Optional resolver for initial session mode (e.g. from AgentModeBridge). */
+  resolveInitialMode?: (sessionID: string | undefined, headerAgent?: string) => string | undefined
   /** Close a Vibe conversation after this long without use. It is resumed from disk on demand. 0 disables. */
   idleMs?: number
   debug?: (message: string, data?: unknown) => void
@@ -95,6 +99,7 @@ const STORAGE_PREFIX = "session:"
 export class VibeSessions {
   private live = new Map<string, Live>()
   private locks = new Map<string, Promise<unknown>>()
+  private lastPromptMessage = new Map<string, string>()
 
   constructor(
     private readonly client: AcpClient,
@@ -107,21 +112,30 @@ export class VibeSessions {
     return this.serialized(request.sessionID, () => this.primary(request.sessionID!, request))
   }
 
+  /** Records the latest OpenCode user message ID for `sessionID` (from `session.hook("prompt")`). */
+  notePromptMessage(sessionID: string, messageID: string) {
+    this.lastPromptMessage.set(sessionID, messageID)
+  }
+
   /** Cancels the idle timers. The child process itself is owned by the client. */
   dispose() {
     for (const live of this.live.values()) clearTimeout(live.timer)
     this.live.clear()
+    this.lastPromptMessage.clear()
   }
 
   /**
    * Forgets a deleted chat session: drops the stored mapping and deletes the Vibe-side conversation via
    * ACP `session/delete` (vibe-acp 3.2.1+). Best-effort — a dead vibe process must not break the delete.
    */
-  async forget(sessionID: string): Promise<void> {
+  async forget(sessionID: string): Promise<string | undefined> {
     const record = await this.load(sessionID)
+    this.stopIdle(sessionID)
     this.live.delete(sessionID)
+    this.lastPromptMessage.delete(sessionID)
     await this.store.remove(STORAGE_PREFIX + sessionID)
     if (record) await this.client.deleteSession(record.acpSessionId).catch(() => {})
+    return record?.acpSessionId
   }
 
   /** The OpenCode session a live Vibe conversation belongs to (for interactive permission prompts). */
@@ -169,18 +183,152 @@ export class VibeSessions {
 
   /** Sets the Vibe session mode of an OpenCode session; returns the applied mode, or undefined when it has no conversation. */
   async setMode(sessionID: string, mode: string): Promise<string | undefined> {
+    return this.serialized(sessionID, async () => {
+      const live = await this.ensureLive(sessionID)
+      if (!live) return undefined
+      this.stopIdle(sessionID)
+      try {
+        const configured = await this.setConfig(live, MODE_CONFIG_ID, mode)
+        this.syncLive(live, configured)
+        if (live.mode !== mode) live.mode = mode
+        return live.mode
+      } finally {
+        this.schedule(sessionID)
+      }
+    })
+  }
+
+  /** Returns the currently tracked Vibe mode for a live OpenCode session, if known. */
+  modeOfSession(sessionID: string): string | undefined {
+    return this.live.get(sessionID)?.mode
+  }
+
+  /**
+   * Runs `fn` with an active `acpSessionId` for `sessionID`, reusing a live/reattached conversation when
+   * available or opening a short-lived scratch session and closing it in `finally`.
+   */
+  async withSessionId<T>(sessionID: string | undefined, fn: (acpSessionId: string) => Promise<T>): Promise<T> {
+    if (sessionID) {
+      const existing = await this.resolveLive(sessionID)
+      if (existing) return fn(existing)
+    }
+    const scratch = await this.create(false)
+    try {
+      return await fn(scratch.acpSessionId)
+    } finally {
+      await this.close(scratch.acpSessionId)
+    }
+  }
+
+  /** Resolves a live `acpSessionId` for `sessionID`, reattaching from disk if needed. Returns undefined if none/missing. */
+  async resolveLive(sessionID: string): Promise<string | undefined> {
+    return this.serialized(sessionID, async () => {
+      const live = await this.ensureLive(sessionID)
+      if (!live) return undefined
+      this.schedule(sessionID)
+      return live.acpSessionId
+    })
+  }
+
+  /**
+   * Sends a slash command prompt (e.g. `/compact`, `/reload`, `/mcp`) on an existing live/reattached session.
+   * Returns undefined if `sessionID` has no Vibe conversation yet.
+   */
+  async promptOnSession(
+    sessionID: string,
+    text: string,
+    signal?: AbortSignal,
+  ): Promise<{ text: string; updates: SessionUpdate[]; result: PromptResult } | undefined> {
+    return this.serialized(sessionID, async () => {
+      const live = await this.ensureLive(sessionID)
+      if (!live) return undefined
+      this.stopIdle(sessionID)
+      try {
+        const updates: SessionUpdate[] = []
+        let replyText = ""
+        const result = await this.client.prompt(
+          live.acpSessionId,
+          [{ type: "text", text }],
+          (update) => {
+            updates.push(update)
+            if (update.sessionUpdate === "config_option_update") this.syncLive(live, (update as ConfigOptionUpdate).configOptions)
+            if (update.sessionUpdate === "agent_message_chunk" && "content" in update) {
+              replyText += contentText(update.content)
+            }
+          },
+          signal,
+        )
+        return { text: replyText, updates, result }
+      } finally {
+        this.schedule(sessionID)
+      }
+    })
+  }
+
+  private async ensureLive(sessionID: string): Promise<Live | undefined> {
     const live = this.live.get(sessionID)
-    const acpSessionId = live?.acpSessionId ?? (await this.load(sessionID))?.acpSessionId
-    if (!acpSessionId) return undefined
-    await this.setConfig({ acpSessionId }, MODE_CONFIG_ID, mode)
-    if (live) live.mode = mode
-    return mode
+    if (live && live.generation === this.client.generation && this.client.running) return live
+    const record = await this.load(sessionID)
+    if (!record) return undefined
+    const status = await this.reattach(sessionID, record)
+    if (status !== "ok") return undefined
+    return this.live.get(sessionID)
+  }
+
+  /**
+   * Replays `session/load` on an existing conversation to collect user `messageId`s in order.
+   * Used as a fallback by `RewindBridge` when `user_message_chunk` omitted `messageId` during `session/prompt`.
+   */
+  async loadEntryIds(sessionID: string): Promise<string[]> {
+    return this.serialized(sessionID, async () => {
+      const live = await this.ensureLive(sessionID)
+      if (!live) return []
+      this.stopIdle(sessionID)
+      const ids: string[] = []
+      let lastId: string | undefined
+      const release = this.client.listen(live.acpSessionId, (update) => {
+        if (update.sessionUpdate !== "user_message_chunk") return
+        const msgId = (update as { messageId?: unknown }).messageId
+        if (typeof msgId === "string" && msgId && msgId !== lastId) {
+          lastId = msgId
+          ids.push(msgId)
+        }
+      })
+      try {
+        await this.client.request("session/load", {
+          sessionId: live.acpSessionId,
+          cwd: this.options.cwd,
+          mcpServers: this.options.mcpServers ?? [],
+        })
+        return ids
+      } catch (error) {
+        this.options.debug?.("session/load for entry ids failed", String(error))
+        return []
+      } finally {
+        release()
+        this.schedule(sessionID)
+      }
+    })
+  }
+
+  /** Updates the persisted SessionRecord for `sessionID` if one exists. */
+  async updateRecord(sessionID: string, updater: (record: SessionRecord) => SessionRecord): Promise<void> {
+    await this.serialized(sessionID, async () => {
+      const record = await this.load(sessionID)
+      if (!record) return
+      await this.save(sessionID, updater(record))
+    })
   }
 
   private async primary(sessionID: string, request: RunRequest): Promise<RunOutcome> {
     const groups = fingerprint(request.prompt)
     const record = await this.load(sessionID)
-    let decision = decide(groups, record)
+    const compactedMatched = Boolean(
+      record?.compactedSummary &&
+        groups.length >= 2 &&
+        compactedPrefixMatches(request.prompt, groups, record.compactedSummary),
+    )
+    let decision = decide(groups, record, compactedMatched)
     // The recorded conversation, when verified not to exist in Vibe any more (nothing to retire then).
     let recordGone = false
     let reattached = false
@@ -206,12 +354,13 @@ export class VibeSessions {
     const continuing = decision.kind === "continue"
     const rendered = decision.kind === "continue" ? continued(request.prompt, groups, decision) : replayed(request.prompt, groups)
     const previous = this.live.get(sessionID)
-    const live = continuing ? previous! : await this.create(true)
+    const live = continuing ? previous! : await this.create(true, this.options.resolveInitialMode?.(sessionID, request.headerAgent))
     if (!continuing) this.live.set(sessionID, live)
     const mode: RunMode = continuing ? (reattached ? "reattached" : "continue") : "fresh"
     const reason = decision.kind === "fresh" ? describeReason(record ? decision.reason : "no-record") : undefined
 
     let text = ""
+    let vibeEntryId: string | undefined
     let sent = false
     let engaged = false
     const tools = new Map<string, ToolIdentity>()
@@ -220,6 +369,10 @@ export class VibeSessions {
       // vibe-acp 3.2.2 pushes config_option_update when org config or the catalog changes: keep the live
       // model/level/mode in sync so the next turn does not fight the update with stale set_config_option calls.
       if (update.sessionUpdate === "config_option_update") this.syncLive(live, (update as ConfigOptionUpdate).configOptions)
+      if (update.sessionUpdate === "user_message_chunk") {
+        const msgId = (update as { messageId?: unknown }).messageId
+        if (typeof msgId === "string" && msgId) vibeEntryId = msgId
+      }
       if (update.sessionUpdate === "agent_message_chunk") text += contentText((update as { content?: unknown }).content)
       if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
         const call = update as ToolCallUpdate
@@ -243,14 +396,25 @@ export class VibeSessions {
       }
       this.schedule(sessionID)
     }
+    const opencodeMessageId = this.lastPromptMessage.get(sessionID)
     const commit = async (reply: string) => {
+      const priorTurns = continuing ? (record?.turns ?? []).filter((t) => t.groupIndex < groups.length - 1) : []
+      const lastUserGroupIndex = groups.length - 1
+      const turns =
+        opencodeMessageId && lastUserGroupIndex >= 0
+          ? [...priorTurns, { opencodeMessageId, ...(vibeEntryId ? { vibeEntryId } : {}), groupIndex: lastUserGroupIndex }]
+          : priorTurns.length > 0
+            ? priorTurns
+            : undefined
       await this.save(sessionID, {
         v: 1,
         acpSessionId: live.acpSessionId,
         model: request.modelId,
         cwd: this.options.cwd,
         history: [...groups.map((group) => group.hash), reply],
+        ...(turns ? { turns } : {}),
       })
+      if (opencodeMessageId) this.lastPromptMessage.delete(sessionID)
       if (!continuing) {
         // Close what this turn replaced, but never the conversation that just answered.
         const retired = new Set([recordGone ? undefined : record?.acpSessionId, previous?.acpSessionId])
@@ -298,7 +462,7 @@ export class VibeSessions {
     }
   }
 
-  private async create(primary: boolean): Promise<Live> {
+  private async create(primary: boolean, initialMode?: string): Promise<Live> {
     const setup = await this.client.request<SessionSetup>("session/new", { cwd: this.options.cwd, mcpServers: this.options.mcpServers ?? [] })
     // Never let catalog bookkeeping break a request, and skip helper sessions.
     if (primary) {
@@ -316,10 +480,11 @@ export class VibeSessions {
       level: thinkingOf(setup.configOptions)?.default,
       mode: modeOf(setup.configOptions) ?? setup.modes?.currentModeId,
     }
-    if (primary && this.options.mode && live.mode !== this.options.mode) {
+    const targetMode = initialMode ?? this.options.mode
+    if (primary && targetMode && live.mode !== targetMode) {
       try {
-        await this.setConfig(live, MODE_CONFIG_ID, this.options.mode)
-        live.mode = this.options.mode
+        await this.setConfig(live, MODE_CONFIG_ID, targetMode)
+        live.mode = targetMode
       } catch (error) {
         this.options.debug?.("mode option not applied", String(error))
       }
@@ -355,10 +520,11 @@ export class VibeSessions {
       mode: modeOf(setup?.configOptions) ?? setup?.modes?.currentModeId,
     }
     this.live.set(sessionID, live)
-    if (this.options.mode && live.mode !== this.options.mode) {
+    const desiredMode = this.options.resolveInitialMode?.(sessionID) ?? this.options.mode
+    if (desiredMode && live.mode !== desiredMode) {
       try {
-        await this.setConfig(live, MODE_CONFIG_ID, this.options.mode)
-        live.mode = this.options.mode
+        await this.setConfig(live, MODE_CONFIG_ID, desiredMode)
+        live.mode = desiredMode
       } catch (error) {
         this.options.debug?.("mode option not applied after resume", String(error))
       }
@@ -505,6 +671,17 @@ function describeReason(reason: string) {
     default:
       return "unexpected message sequence"
   }
+}
+
+function compactedPrefixMatches(prompt: LanguageModelV3Prompt, groups: readonly Group[], summary: string): boolean {
+  const end = groups[1]?.start ?? prompt.length
+  const prefixText = flattenContent(prompt.slice(groups[0]!.start, end))
+    .blocks.map((block) => ("text" in block ? block.text : ""))
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim()
+  const needle = summary.replace(/\s+/g, " ").trim()
+  return needle.length > 0 && prefixText.includes(needle)
 }
 
 function isRecord(value: unknown): value is SessionRecord {

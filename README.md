@@ -53,9 +53,18 @@ local stdio servers as `{ name, command, args, env }`. Disabled and OAuth server
 Non-image file attachments are forwarded as ACP `resource` blocks (inlined text/base64) or `resource_link` (remote
 URLs), which vibe-acp 3.2.2 accepts via `prompt_capabilities.embedded_context`. Images still go as image blocks.
 
-Slash commands: `/vibe-logout` (ACP `logout`), `/vibe-status` (`_auth/status`), `/vibe-mode <mode>`
-(`session/set_config_option`). OpenCode session deletions, forks and renames are forwarded to Vibe
-(`session/delete`, `session/fork`, `_session/set_title`).
+Slash commands: `/vibe-logout` (ACP `logout`), `/vibe-status` (`_auth/status`), `/vibe-mode [mode]`
+(`session/set_config_option`), `/vibe-usage` (`_account/read`), `/vibe-whoami` (`_identity/read` + `_account/read`),
+`/vibe-reload` (`/reload` + catalog refresh), `/vibe-trust [trust|untrust]` (`_trust/*`), `/vibe-mcp [args]`,
+`/vibe-loops [list|create|delete|clear]` (`_loops/*`), and `/vibe-loglevel [level]` (`_logLevel/*`).
+OpenCode session deletions, forks, renames, agent switches (`plan` -> `ask`), and reverts (`_rewind/to` with
+`restoreFiles: false`) are forwarded to Vibe automatically. Interactive `ask_user_question` prompts (`elicitation/create`)
+bridge to OpenCode's native `session.form`, and OpenCode compaction (`session.hook("compaction")`) runs Vibe's
+in-place `/compact` when a Vibe conversation is active.
+
+Plugin options (`opencode.jsonc`): `permission` (`allow` | `deny` | `ask`), `mode`, `titleModel`, `command`,
+`probeHome`, `debug`, `elicitation` (default `true`), `nativeCompaction` (default `true`), `syncAgentMode`
+(default `true`), `agentModeMap`, and `delegateTools` (`{ fs?: boolean; terminal?: boolean }`, default `false`).
 
 ### Models and thinking levels
 

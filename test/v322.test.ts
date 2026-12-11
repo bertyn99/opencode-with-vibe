@@ -5,7 +5,8 @@ import { AcpRpcError, type AcpMcpServer } from "../src/acp/types"
 import { choosePermission } from "../src/acp/client"
 import { probeCatalog } from "../src/probe"
 import { userContent } from "../src/sync/render"
-import { VibeLanguageModel } from "../src/model"
+import { readCatalog, serializeCatalog } from "../src/catalog"
+import { friendlyError, VibeLanguageModel } from "../src/model"
 import { VibeRetryableError, VibeSessions } from "../src/sessions"
 import {
   FAKE_CATALOG,
@@ -250,9 +251,20 @@ describe("3.x OpenCode integration", () => {
   test("3.2 retryDecision: bounded retry only for pre-delivery retryables", () => {
     expect(retryDecision(new VibeRetryableError("x"), 1)).toEqual({ retry: true, delay: 2000 })
     expect(retryDecision(new AcpRpcError(-31009, "x"), 2)).toEqual({ retry: true, delay: 2000 })
+    expect(retryDecision(friendlyError(new AcpRpcError(-31009, "check failed")), 1)).toEqual({ retry: true, delay: 2000 })
+    // OpenCode v2.1 passes serialized SessionError.Error objects (`{ type, message }`) to the retry hook.
+    const serialized = { type: "unknown", message: friendlyError(new AcpRpcError(-31009, "check failed")).message }
+    expect(retryDecision(serialized, 1)).toEqual({ retry: true, delay: 2000 })
+    expect(retryDecision({ type: "VibeRetryableError", message: "anything" }, 1)).toEqual({ retry: true, delay: 2000 })
     expect(retryDecision(new VibeRetryableError("x"), 3)).toEqual({ retry: false })
     expect(retryDecision(new AcpRpcError(-32000, "x"), 1)).toEqual({ retry: false })
     expect(retryDecision(new Error("boom"), 1)).toEqual({ retry: false })
+  })
+
+  test("readCatalog preserves stale flag across restarts", () => {
+    const stored = serializeCatalog([{ id: "old", name: "Old", stale: true }])
+    const loaded = readCatalog(stored)
+    expect(loaded).toEqual([{ id: "old", name: "Old", stale: true }])
   })
 })
 

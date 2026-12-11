@@ -1,0 +1,396 @@
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import type { LanguageModelV3, LanguageModelV3Prompt } from "@ai-sdk/provider"
+import type { Plugin } from "@opencode/plugin"
+import type { AcpClient } from "../../src/acp/client"
+import { createPlugin, type McpServerLike, type VibeOptions } from "../../src/plugin"
+import { fakeClient, fakeEnv, primaryHeaders, run, type FakeEnv } from "../helpers"
+
+type Ctx = Parameters<Plugin.Plugin["setup"]>[0]
+
+export interface RegisteredProvider {
+  info: Record<string, unknown>
+  models: Record<string, unknown>[]
+}
+
+export interface RecordedCommand {
+  name: string
+  description: string
+  execute: (input: { sessionID: string; prompt?: string | { text: string } }) => Promise<void>
+}
+
+export interface RecordedSynthetic {
+  sessionID: string
+  text: string
+  resume?: boolean
+}
+
+export interface RecordedForm {
+  id: string
+  sessionID: string
+  title: string
+  fields: Record<string, unknown>[]
+  cancelled?: boolean
+  cancelMessage?: string
+}
+
+export interface RecordedIntegrationStatus {
+  integrationID: string
+  connection?: unknown
+  status: unknown
+}
+
+export interface HostEvent {
+  type: string
+  location?: { directory: string }
+  data: Record<string, unknown>
+}
+
+interface Subscriber {
+  types: Set<string> | undefined
+  queue: HostEvent[]
+  notify?: () => void
+  closed: boolean
+}
+
+/**
+ * Full-featured OpenCode v2.1 host simulator for plugin-level tests:
+ * - `provider.transform` / `provider.reload()`
+ * - `mcp.transform` / `reloadMcp()`
+ * - `event.subscribe` / `emitEvent()`
+ * - `command.transform` / `runCommand()` + `session.synthetic`
+ * - `aisdk.hook("sdk")` (with OpenCode's persistent SDK / model caches)
+ * - `session.hook` (`model.request`, `retry`, `experimental.model.resolve`)
+ * - `permission.assert`
+ */
+export class FakeOpenCode {
+  private sdkHooks = new Set<(event: { sdk?: any }) => void>()
+  private sdk: { languageModel(id: string): LanguageModelV3 } | undefined
+  private languages = new Map<string, LanguageModelV3>()
+  private cleanups: (() => Promise<void>)[] = []
+  private providerTransforms = new Set<(editor: { add: (entry: RegisteredProvider) => void }) => void>()
+  private mcpTransforms = new Set<(editor: { list: () => (readonly [string, McpServerLike])[] }) => void>()
+  private subscribers = new Set<Subscriber>()
+  private sessionHooks = new Map<string, Set<(event: any) => void>>()
+  private ownedProbeHome: string | undefined
+
+  readonly probeHome: string
+  readonly options: VibeOptions
+  readonly store: Map<string, unknown>
+  readonly clients: AcpClient[] = []
+  readonly providers = new Map<string, RegisteredProvider>()
+  readonly commands = new Map<string, RecordedCommand>()
+  readonly synthetics: RecordedSynthetic[] = []
+  readonly permissionCalls: Record<string, unknown>[] = []
+  readonly forms = new Map<string, RecordedForm>()
+  readonly integrationMethods = new Map<string, Map<string, Record<string, any>>>()
+  readonly integrationStatuses: RecordedIntegrationStatus[] = []
+  activeIntegration: { integrationID: string; methodID?: string; [key: string]: unknown } | undefined
+  private nextFormId = 1
+  mcpEntries: (readonly [string, McpServerLike])[] = []
+  mcpDisposeCount = 0
+  reloadCount = 0
+  permissionHandler: (input: Record<string, unknown>) => Promise<void> = async () => {}
+
+  constructor(
+    readonly env: FakeEnv,
+    readonly directory: string,
+    options: VibeOptions = {},
+    store = new Map<string, unknown>(),
+  ) {
+    if (options.probeHome) {
+      this.probeHome = options.probeHome
+      this.options = options
+    } else {
+      this.ownedProbeHome = mkdtempSync(join(tmpdir(), "vibe-fake-opencode-"))
+      this.probeHome = this.ownedProbeHome
+      this.options = { ...options, probeHome: this.probeHome }
+    }
+    this.store = store
+  }
+
+  ctx(): Ctx {
+    return {
+      options: this.options,
+      location: { directory: this.directory },
+      storage: {
+        get: async (key: string) => this.store.get(key),
+        set: async (key: string, value: unknown) => void this.store.set(key, structuredClone(value)),
+        remove: async (key: string) => void this.store.delete(key),
+      },
+      provider: {
+        transform: async (callback: (editor: { add: (entry: RegisteredProvider) => void }) => void) => {
+          this.providerTransforms.add(callback)
+          this.runProviderTransform(callback)
+          return { dispose: async () => void this.providerTransforms.delete(callback) }
+        },
+        reload: async () => {
+          this.reloadCount++
+          this.providers.clear()
+          for (const cb of this.providerTransforms) this.runProviderTransform(cb)
+        },
+      },
+      mcp: {
+        transform: async (callback: (editor: { list: () => (readonly [string, McpServerLike])[] }) => void) => {
+          this.mcpTransforms.add(callback)
+          callback({ list: () => this.mcpEntries })
+          return {
+            dispose: async () => {
+              this.mcpDisposeCount++
+              this.mcpTransforms.delete(callback)
+            },
+          }
+        },
+        list: async () => ({ data: [] }),
+        reload: async () => this.reloadMcp(this.mcpEntries),
+      },
+      event: {
+        subscribe: ({ types, signal }: { types?: string[]; signal?: AbortSignal } = {}) => {
+          const sub: Subscriber = {
+            types: types ? new Set(types) : undefined,
+            queue: [],
+            closed: Boolean(signal?.aborted),
+          }
+          this.subscribers.add(sub)
+          signal?.addEventListener("abort", () => {
+            sub.closed = true
+            this.subscribers.delete(sub)
+            sub.notify?.()
+          })
+          return {
+            [Symbol.asyncIterator]: async function* () {
+              while (!sub.closed) {
+                if (sub.queue.length === 0) {
+                  await new Promise<void>((resolve) => {
+                    sub.notify = resolve
+                  })
+                  sub.notify = undefined
+                  continue
+                }
+                yield sub.queue.shift()!
+              }
+            },
+          }
+        },
+      },
+      command: {
+        transform: async (callback: (editor: { add: (cmd: RecordedCommand) => void }) => void) => {
+          const added: string[] = []
+          callback({
+            add: (cmd) => {
+              added.push(cmd.name)
+              this.commands.set(cmd.name, cmd)
+            },
+          })
+          return {
+            dispose: async () => {
+              for (const name of added) this.commands.delete(name)
+            },
+          }
+        },
+        list: async () => [...this.commands.values()],
+        reload: async () => {},
+      },
+      aisdk: {
+        hook: async (_name: string, callback: (event: { sdk?: any }) => void) => {
+          this.sdkHooks.add(callback)
+          return { dispose: async () => void this.sdkHooks.delete(callback) }
+        },
+      },
+      session: {
+        hook: async (name: string, callback: (event: any) => void) => {
+          const set = this.sessionHooks.get(name) ?? new Set()
+          set.add(callback)
+          this.sessionHooks.set(name, set)
+          return { dispose: async () => void set.delete(callback) }
+        },
+        synthetic: async (input: RecordedSynthetic) => {
+          this.synthetics.push(input)
+        },
+        form: {
+          create: async (input: { sessionID: string; id?: string; title: string; fields: Record<string, unknown>[] }) => {
+            const id = input.id ?? `form_${this.nextFormId++}`
+            const form: RecordedForm = { id, sessionID: input.sessionID, title: input.title, fields: input.fields }
+            this.forms.set(id, form)
+            return form
+          },
+          cancel: async (input: { sessionID: string; formID: string; message?: string }) => {
+            const form = this.forms.get(input.formID)
+            if (form) {
+              form.cancelled = true
+              form.cancelMessage = input.message
+            }
+            this.emitEvent({ type: "form.cancelled", data: { id: input.formID, sessionID: input.sessionID } })
+          },
+        },
+      },
+      integration: {
+        transform: async (callback: (editor: any) => void) => {
+          const methods = this.integrationMethods
+          const refs = new Map<string, { id: string; name: string }>()
+          callback({
+            list: () => [...refs.values()],
+            get: (id: string) => refs.get(id),
+            update: (id: string, fn: (item: { id: string; name: string }) => void) => {
+              const entry = refs.get(id) ?? { id, name: id }
+              fn(entry)
+              refs.set(id, entry)
+            },
+            remove: (id: string) => {
+              refs.delete(id)
+              methods.delete(id)
+            },
+            method: {
+              list: (id: string) => [...(methods.get(id)?.values() ?? [])],
+              update: (entry: { integrationID: string; method: Record<string, any> }) => {
+                const map = methods.get(entry.integrationID) ?? new Map<string, Record<string, any>>()
+                const key = String(entry.method.id ?? entry.method.type)
+                map.set(key, entry)
+                methods.set(entry.integrationID, map)
+              },
+              remove: (id: string, method: Record<string, any>) => {
+                methods.get(id)?.delete(String(method.id ?? method.type))
+              },
+            },
+          })
+          return { dispose: async () => void this.integrationMethods.clear() }
+        },
+        connection: {
+          active: async (integrationID: string) =>
+            this.activeIntegration?.integrationID === integrationID ? this.activeIntegration : undefined,
+          resolve: async (integrationID: string) =>
+            this.activeIntegration?.integrationID === integrationID ? this.activeIntegration : undefined,
+          status: async (input: { integrationID: string; connection?: unknown; status: unknown }) => {
+            this.integrationStatuses.push({
+              integrationID: input.integrationID,
+              connection: input.connection,
+              status: input.status,
+            })
+          },
+        },
+      },
+      permission: {
+        assert: async (input: Record<string, unknown>) => {
+          this.permissionCalls.push(input)
+          await this.permissionHandler(input)
+        },
+      },
+    } as unknown as Ctx
+  }
+
+  private runProviderTransform(callback: (editor: { add: (entry: RegisteredProvider) => void }) => void) {
+    callback({
+      add: (entry) => {
+        const id = String(entry.info.id)
+        this.providers.set(id, entry)
+      },
+    })
+  }
+
+  async load(): Promise<() => Promise<void>> {
+    const plugin = createPlugin({
+      createClient: (options) => {
+        const client = fakeClient(this.env, {
+          cwd: options.cwd,
+          permission: options.permission,
+          onPermission: options.onPermission,
+          clientCapabilities: options.clientCapabilities,
+          onElicitation: options.onElicitation,
+          onClientTool: options.onClientTool,
+          onNotification: options.onNotification,
+          onUpdate: options.onUpdate,
+          debug: options.debug,
+          backoffMs: 1,
+        })
+        this.clients.push(client)
+        return client
+      },
+    })
+    const cleanup = (await plugin.setup(this.ctx())) as () => Promise<void>
+    this.cleanups.push(cleanup)
+    return cleanup
+  }
+
+  model(id: string): LanguageModelV3 {
+    if (!this.sdk) {
+      const event: { sdk?: any } = {}
+      for (const hook of this.sdkHooks) hook(event)
+      this.sdk = event.sdk
+    }
+    let language = this.languages.get(id)
+    if (!language) {
+      language = this.sdk!.languageModel(id)
+      this.languages.set(id, language)
+    }
+    return language
+  }
+
+  ask(
+    modelID: string,
+    prompt: LanguageModelV3Prompt,
+    headers: Record<string, string> = primaryHeaders("ses_1"),
+    abortSignal?: AbortSignal,
+    providerOptions?: Record<string, Record<string, any>>,
+  ) {
+    return run(this.model(modelID) as never, prompt, headers, abortSignal, providerOptions)
+  }
+
+  emitEvent(event: HostEvent) {
+    for (const sub of this.subscribers) {
+      if (sub.closed) continue
+      if (sub.types && !sub.types.has(event.type)) continue
+      sub.queue.push(event)
+      sub.notify?.()
+    }
+  }
+
+  reloadMcp(entries: (readonly [string, McpServerLike])[]) {
+    this.mcpEntries = entries
+    for (const cb of this.mcpTransforms) cb({ list: () => this.mcpEntries })
+  }
+
+  async runCommand(name: string, input: { sessionID: string; prompt?: string | { text: string } }) {
+    const cmd = this.commands.get(name)
+    if (!cmd) throw new Error(`command not registered: ${name}`)
+    await cmd.execute(input)
+  }
+
+  runHook<T extends Record<string, unknown>>(name: string, event: T): T {
+    for (const cb of this.sessionHooks.get(name) ?? []) cb(event)
+    return event
+  }
+
+  async runAsyncHook<T extends Record<string, unknown>>(name: string, event: T): Promise<T> {
+    for (const cb of this.sessionHooks.get(name) ?? []) await cb(event)
+    return event
+  }
+
+  replyForm(formID: string, answer: Record<string, unknown>) {
+    const form = this.forms.get(formID)
+    if (!form) throw new Error(`unknown form: ${formID}`)
+    this.emitEvent({ type: "form.replied", data: { id: formID, sessionID: form.sessionID, answer } })
+  }
+
+  cancelForm(formID: string) {
+    const form = this.forms.get(formID)
+    if (!form) throw new Error(`unknown form: ${formID}`)
+    form.cancelled = true
+    this.emitEvent({ type: "form.cancelled", data: { id: formID, sessionID: form.sessionID } })
+  }
+
+  async teardown() {
+    for (const sub of this.subscribers) {
+      sub.closed = true
+      sub.notify?.()
+    }
+    this.subscribers.clear()
+    await Promise.all(this.cleanups.splice(0).map((cleanup) => cleanup().catch(() => {})))
+    await Promise.all(this.clients.map((client) => client.dispose()))
+    if (this.ownedProbeHome) rmSync(this.ownedProbeHome, { recursive: true, force: true })
+  }
+}
+
+export function createHost(options: VibeOptions = {}, env = fakeEnv(), store = new Map<string, unknown>()) {
+  return new FakeOpenCode(env, env.dir, options, store)
+}

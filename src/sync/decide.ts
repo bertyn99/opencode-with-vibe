@@ -1,5 +1,12 @@
 import { ANY_REPLY, type Group } from "./fingerprint"
 
+/** Maps an OpenCode user message ID to a Vibe history entry for native `_rewind/to`. */
+export interface TurnEntry {
+  opencodeMessageId: string
+  vibeEntryId?: string
+  groupIndex: number
+}
+
 /** What is persisted per OpenCode session so the matching vibe conversation can be found again. */
 export interface SessionRecord {
   v: 1
@@ -11,6 +18,10 @@ export interface SessionRecord {
   cwd: string
   /** Hashes of the groups vibe has already seen, in order. A trailing `ANY_REPLY` marks an interrupted turn. */
   history: string[]
+  /** Set after in-place Vibe `/compact`: expected summary text so the next turn continues instead of replaying. */
+  compactedSummary?: string
+  /** Optional mapping from OpenCode user message IDs to Vibe entry IDs and group indices for `/rewind`. */
+  turns?: TurnEntry[]
 }
 
 export type Decision =
@@ -19,8 +30,20 @@ export type Decision =
   /** The recorded conversation is a prefix: send only `groups[from..]` (all user messages). */
   | { kind: "continue"; from: number }
 
-export function decide(groups: readonly Group[], record: SessionRecord | undefined): Decision {
+export function decide(
+  groups: readonly Group[],
+  record: SessionRecord | undefined,
+  compactedMatched = false,
+): Decision {
   if (!record || record.history.length === 0) return { kind: "fresh", reason: "no-record" }
+  if (record.compactedSummary !== undefined && compactedMatched) {
+    let from = 1
+    while (from < groups.length && groups[from]!.role !== "user") from++
+    const rest = groups.slice(from)
+    if (rest.length > 0 && rest.every((group) => group.role === "user")) {
+      return { kind: "continue", from }
+    }
+  }
   const saved = record.history
   let s = 0
   let g = 0

@@ -143,12 +143,147 @@ export interface PlanUpdate {
   _meta?: { effect_entry_id?: string }
 }
 
-/** Any other `session/update` (commands, session info, mode...). Ignored by this plugin. */
+export interface AvailableCommand {
+  name: string
+  description?: string
+  input?: { hint?: string } | null
+}
+
+export interface AvailableCommandsUpdate {
+  sessionUpdate: "available_commands_update"
+  availableCommands?: AvailableCommand[]
+}
+
+/** Any other `session/update` (session info, mode...). */
 export interface OtherUpdate {
   sessionUpdate: string
 }
 
-export type SessionUpdate = ToolCallUpdate | TextChunkUpdate | UsageUpdate | ConfigOptionUpdate | PlanUpdate | OtherUpdate
+export type SessionUpdate =
+  | ToolCallUpdate
+  | TextChunkUpdate
+  | UsageUpdate
+  | ConfigOptionUpdate
+  | PlanUpdate
+  | AvailableCommandsUpdate
+  | OtherUpdate
+
+export interface ClientCapabilities {
+  fs?: { readTextFile?: boolean; writeTextFile?: boolean }
+  terminal?: boolean
+  elicitation?: { form?: Record<string, never> }
+  _meta?: {
+    "browser-auth-delegated"?: boolean
+    "terminal-auth"?: boolean
+    [key: string]: unknown
+  }
+}
+
+export interface AuthMethodInfo {
+  id: string
+  name?: string
+  description?: string
+  _meta?: Record<string, unknown>
+}
+
+export interface InitializeResponse {
+  protocolVersion?: number
+  agentCapabilities?: Record<string, unknown>
+  agentInfo?: { name?: string; version?: string; title?: string }
+  authMethods?: AuthMethodInfo[]
+}
+
+export interface ElicitationOption {
+  const: string
+  title?: string
+}
+
+export type ElicitationProperty =
+  | { type: "string"; title?: string; description?: string; oneOf?: ElicitationOption[] }
+  | { type: "array"; title?: string; description?: string; items?: { anyOf?: ElicitationOption[] } }
+
+export interface ElicitationCreateRequest {
+  message: string
+  mode: "form"
+  sessionId: string
+  toolCallId?: string
+  requestedSchema: {
+    properties?: Record<string, ElicitationProperty>
+    required?: string[]
+    description?: string
+  }
+}
+
+export type ElicitationResponse =
+  | { action: "accept"; content: Record<string, string | string[]> }
+  | { action: "cancel" | "decline" }
+
+export interface FsReadTextFileRequest {
+  sessionId: string
+  path: string
+  line?: number
+  limit?: number
+}
+
+export interface FsWriteTextFileRequest {
+  sessionId: string
+  path: string
+  content: string
+}
+
+export interface TerminalCreateRequest {
+  sessionId: string
+  command: string
+  args?: string[]
+  env?: Array<{ name: string; value: string }>
+  cwd?: string
+  outputByteLimit?: number
+}
+
+export interface TerminalIdRequest {
+  sessionId: string
+  terminalId: string
+}
+
+export interface SessionRetryingNotification {
+  sessionId?: string
+  category?: string
+  detail?: string
+}
+
+export interface AccountReadResult {
+  plan?: { name?: string; kind?: string }
+  budget?: { usage_percentage?: number; reset_at?: string; payg_enabled?: boolean }
+  status?: string
+  [key: string]: unknown
+}
+
+export interface IdentityReadResult {
+  email?: string
+  name?: string
+  organization?: string
+  workspace?: string
+  domain?: string
+  [key: string]: unknown
+}
+
+export interface TrustStatusResult {
+  status?: string
+  cwd?: string
+  trusted?: boolean
+  [key: string]: unknown
+}
+
+export interface LogLevelResult {
+  level?: string
+  sessionOverride?: string | null
+  [key: string]: unknown
+}
+
+export interface RewindToResult {
+  rewound?: boolean
+  [key: string]: unknown
+}
 
 export interface PermissionOption {
   optionId: string
@@ -195,4 +330,4 @@ export const MODEL_REQUIRES_UPGRADE_CODE = -31012
 export const SESSION_ENDED_CODE = -31013
 
 /** Plugin version reported to vibe-acp as `clientInfo.version`; kept in sync with package.json. */
-export const PLUGIN_VERSION = "0.1.0"
+export const PLUGIN_VERSION = "0.2.0"

@@ -4,17 +4,24 @@ import { join } from "node:path"
 /**
  * Vibe's default compaction constants (`mistralai_vibe_local_harness/vibe/completion_profile/bounds.py`,
  * verified against vibe 3.2.2): without an explicit threshold a model compacts at
- * `min(256_000, window - 60_000)`, floored at 10_000. ACP `usage_update.size` and the Vibe CLI both
- * show context use against this threshold, not against the model's full window.
+ * `min(256_000, window - 60_000)`, clamped to `[max(min(50_000, floor(window / 2)), 10_000),
+ * window - min(24_000, ceil(window / 4))]`. ACP `usage_update.size` and the Vibe CLI both show
+ * context use against this threshold, not against the model's full window.
  */
 const DEFAULT_THRESHOLD_CAP = 256_000
 const DEFAULT_THRESHOLD_GAP = 60_000
+const THRESHOLD_MIN_CAP = 50_000
 const THRESHOLD_FLOOR = 10_000
+const SUMMARY_HEADROOM_CAP = 24_000
 
 /** The limit Vibe itself shows context use against for a model with the given full window. */
 export function compactionThreshold(window: number): number {
   if (!Number.isFinite(window) || window <= 0) return 0
-  return Math.max(THRESHOLD_FLOOR, Math.min(DEFAULT_THRESHOLD_CAP, window - DEFAULT_THRESHOLD_GAP))
+  const minimum = Math.max(Math.min(THRESHOLD_MIN_CAP, Math.floor(window / 2)), THRESHOLD_FLOOR)
+  const headroom = Math.min(SUMMARY_HEADROOM_CAP, Math.ceil(window / 4))
+  const maximum = window - headroom
+  const preferred = Math.min(DEFAULT_THRESHOLD_CAP, window - DEFAULT_THRESHOLD_GAP)
+  return Math.max(minimum, Math.min(maximum, preferred))
 }
 
 interface CatalogueCacheModel {
