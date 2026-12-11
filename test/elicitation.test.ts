@@ -89,6 +89,29 @@ describe("elicitation bridge (ask_user_question <-> ctx.session.form)", () => {
     expect(result.text).toContain('{"action":"cancel"}')
   })
 
+  it("settles the answer when the reply event carries a different location", async () => {
+    const h = host()
+    await h.load()
+
+    const turn = h.ask("zai-glm-5-3", [user("script:elicit-single")])
+    await new Promise<void>((resolve) => {
+      const check = () => (h.forms.size > 0 ? resolve() : setTimeout(check, 5))
+      check()
+    })
+
+    const form = [...h.forms.values()][0]!
+    // OpenCode stamps form events with the location that owns the form, which is not necessarily the
+    // directory this plugin instance runs in. The bridge settles by form ID alone, so the answer must
+    // still reach the pending `elicitation/create` instead of leaving the ACP turn hanging.
+    h.emitEvent({
+      type: "form.replied",
+      location: { directory: "/somewhere/else" },
+      data: { id: form.id, sessionID: form.sessionID, answer: { framework: "deno" } },
+    })
+    const result = await turn
+    expect(result.text).toContain('{"action":"accept","content":{"framework":"deno"}}')
+  })
+
   it("cancels open OpenCode forms when the turn aborts", async () => {
     const h = host()
     await h.load()

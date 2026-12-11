@@ -394,6 +394,17 @@ export function createPlugin(dependencies: PluginDependencies = {}): VibePlugin 
             ],
             signal: events.signal,
           })) {
+            // Forms are settled by ID, and OpenCode stamps form events with the location that owns the
+            // form rather than this plugin instance's directory. Answer before the guard so a reply
+            // still settles the pending `elicitation/create` instead of leaving the ACP turn hanging.
+            if (event.type === "form.replied") {
+              elicitation?.onFormReplied(event.data as { id?: string; answer?: Record<string, unknown> })
+              continue
+            }
+            if (event.type === "form.cancelled") {
+              elicitation?.onFormCancelled(event.data as { id?: string })
+              continue
+            }
             if (event.location && event.location.directory !== cwd) continue
             if (event.type === "session.deleted") {
               retryingBySession.delete(event.data.sessionID)
@@ -413,10 +424,6 @@ export function createPlugin(dependencies: PluginDependencies = {}): VibePlugin 
               if (data.sessionID && data.to) {
                 await rewind.onRevertCommitted(data.sessionID, data.to).catch(() => {})
               }
-            } else if (event.type === "form.replied") {
-              elicitation?.onFormReplied(event.data as { id?: string; answer?: Record<string, unknown> })
-            } else if (event.type === "form.cancelled") {
-              elicitation?.onFormCancelled(event.data as { id?: string })
             }
           }
         } catch {
