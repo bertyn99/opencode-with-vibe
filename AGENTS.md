@@ -1,0 +1,31 @@
+# AGENTS.md
+
+OpenCode v2 plugin that exposes Mistral Vibe models (`vibe/...`) through the official `vibe-acp` binary over ACP. Single Bun/TypeScript package; no monorepo, no CI.
+
+## Commands
+
+Bun is the toolchain (not npm/node):
+
+- `bun test` — full suite (offline: tests use the scripted fake in `test/fake-agent.ts`, no real CLI needed)
+- `bun test test/convert.test.ts` — single file; `bun test -t "name"` for a filter
+- `bun run typecheck` — `tsc --noEmit` over `src`, `test`, `scripts`; run alongside tests, they catch different things
+- `bun run build` — tsup bundles JS, then `tsc -p tsconfig.build.json` emits declarations. Both steps required; only `dist/` publishes (`main`/`types` point there)
+
+Live scripts hit the real Vibe subscription (cost tokens, need `vibe` signed in and `vibe-acp` on PATH) — not part of `bun test`:
+
+- `bun run scripts/smoke.ts` — two real prompts through the model layer
+- `bun run scripts/reload-live.ts` (optional `RELOAD_MODEL=...`) — plugin hot-reload behavior
+
+## Architecture notes
+
+- `server.ts` is the entry OpenCode resolves for a local plugin directory; keep it a bare re-export of `src/plugin.ts`.
+- Model discovery probes `vibe-acp` by switching a scratch session through every model. The probe mutates `active_model` in Vibe's `config.toml`, so it must run against a temp mirror of `VIBE_HOME` (`mirrorProbeHome` in `src/plugin.ts`), never the real home.
+- The hard-coded `DEFAULT_CATALOG` in `src/models.ts` mirrors what `vibe-acp` 3.1.3 ships; it is the fallback while probing runs. The discovered catalog is cached in the plugin store under the versioned key `catalog.v2` — bump the key if the shape changes.
+- `src/sync/` implements session continuity: prompts are split into groups and hashed (key-order-independent canonical JSON in `sync/canonical.ts`), persisted as a `SessionRecord`, and `sync/decide.ts` picks fresh/resume/replace. A trailing `ANY_REPLY` marker means vibe took the turn but never finished it — such turns are never re-sent.
+- Tests in `test/review.test.ts` are grouped by numbered constraints (C1–C3, M1–M7) from an independent review; the behavior each group pins is documented at the top of that file.
+
+## Conventions
+
+- tsconfig uses `noUncheckedIndexedAccess` and `verbatimModuleSyntax`: index access needs non-null assertions, and type-only imports must use `import type`.
+- No linter is configured; strict typecheck plus tests are the verification bar.
+- README.md's "Known limitations" are real product behavior (e.g. session mode repair after model switch), not bugs to fix.

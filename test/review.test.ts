@@ -7,7 +7,7 @@ import { mapUsage } from "../src/convert"
 import { createCatalog } from "../src/catalog"
 import { decide, type SessionRecord } from "../src/sync/decide"
 import { ANY_REPLY, assistantHash, groups, toolInput } from "../src/sync/fingerprint"
-import { userContent } from "../src/sync/render"
+import { renderHistory, userContent } from "../src/sync/render"
 import {
   assistant,
   echoReply,
@@ -269,6 +269,34 @@ describe("M2: assistant groups include tool-call identity", () => {
     for (const part of echoed.content) if (part.type === "tool-call") part.toolName = "vibe_other"
     await run(model(), [user("script:mixed"), echoed, user("next")])
     expect(outcomes.at(-1)!.mode).toBe("fresh")
+  })
+
+  test("synthetic plan calls (vibe-plan-*) never count: same hash with or without them, and a plan-only reply records nothing", () => {
+    const planOnly: LanguageModelV3Prompt[number] = {
+      role: "assistant",
+      content: [{ type: "tool-call", toolCallId: "vibe-plan-0", toolName: "todowrite", input: '{"todos":[]}', providerExecuted: true }],
+    }
+    expect(groups([planOnly])).toEqual([])
+    const withText: LanguageModelV3Prompt[number] = {
+      role: "assistant",
+      content: [{ type: "text", text: "done" }, ...planOnly.content],
+    }
+    expect(groups([withText])[0]!.hash).toBe(assistantHash("done"))
+  })
+
+  test("renderHistory drops synthetic plan calls from the replay, but keeps real tool calls", () => {
+    const text = renderHistory([
+      {
+        role: "assistant",
+        content: [
+          { type: "tool-call", toolCallId: "vibe-plan-0", toolName: "todowrite", input: '{"todos":[]}', providerExecuted: true },
+          { type: "tool-result", toolCallId: "vibe-plan-0", toolName: "todowrite", output: { type: "text", value: "[]" } },
+          { type: "tool-call", toolCallId: "call_1", toolName: "vibe_bash", input: '{"cmd":"ls"}', providerExecuted: true },
+        ],
+      },
+    ] as LanguageModelV3Prompt)
+    expect(text).not.toContain("vibe-plan-0")
+    expect(text).toContain("(called tool vibe_bash")
   })
 })
 

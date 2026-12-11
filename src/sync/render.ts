@@ -1,5 +1,6 @@
 import type { LanguageModelV3Message, LanguageModelV3Prompt } from "@ai-sdk/provider"
 import type { ContentBlock } from "../acp/types"
+import { PLAN_CALL_PREFIX } from "./fingerprint"
 
 type UserMessage = Extract<LanguageModelV3Message, { role: "user" }>
 type FilePart = Extract<UserMessage["content"][number], { type: "file" }>
@@ -124,9 +125,14 @@ export function renderHistory(messages: readonly LanguageModelV3Message[]) {
     if (message.role === "assistant") {
       const body = message.content.flatMap((part) => {
         if (part.type === "text") return [part.text]
-        if (part.type === "tool-call")
+        if (part.type === "tool-call") {
+          if (part.toolCallId.startsWith(PLAN_CALL_PREFIX)) return []
           return [`(called tool ${part.toolName} with ${clip(typeof part.input === "string" ? part.input : JSON.stringify(part.input))})`]
-        if (part.type === "tool-result") return [`(tool ${part.toolName} returned ${clip(outputText(part.output))})`]
+        }
+        if (part.type === "tool-result") {
+          if (part.toolCallId.startsWith(PLAN_CALL_PREFIX)) return []
+          return [`(tool ${part.toolName} returned ${clip(outputText(part.output))})`]
+        }
         if (part.type === "file") return [`[file: ${part.mediaType}]`]
         return []
       })

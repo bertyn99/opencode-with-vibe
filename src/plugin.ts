@@ -2,9 +2,10 @@ import type { Plugin, PluginOptions } from "@opencode/plugin"
 import { AcpClient, choosePermission, type AcpClientOptions, type PermissionOutcome } from "./acp/client"
 import { AcpRpcError, AUTH_CHECK_RETRYABLE_CODE, type AcpMcpServer, type PermissionRequest } from "./acp/types"
 import { createCatalog, discoverOnce, readCatalog, serializeCatalog } from "./catalog"
+import { readCatalogueLimits, readHiddenModels } from "./home-catalog"
 import { KIND_HEADER, PROVIDER_ID as MODEL_PROVIDER, SESSION_HEADER, VibeLanguageModel } from "./model"
-import { DEFAULT_CATALOG, PROVIDER_ID, PROVIDER_NAME, PROVIDER_PACKAGE, toModel } from "./models"
-import { probeCatalog } from "./probe"
+import { DEFAULT_CATALOG, PROVIDER_ID, PROVIDER_NAME, PROVIDER_PACKAGE, toModel, type CatalogModel } from "./models"
+import { probeCatalog, disambiguateNames } from "./probe"
 import { cpSync, existsSync, mkdtempSync, rmSync, statSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
@@ -216,8 +217,19 @@ export function createPlugin(dependencies: PluginDependencies = {}): VibePlugin 
         debug,
       })
 
+      // Vibe's model catalogue cache (mirrored with the home) states each model's real window and compaction
+      // threshold — the number the Vibe CLI shows context use against. Applying it at startup replaces
+      // placeholder sizes (and values learned from an older Vibe routing) before the picker is ever built.
+      const limits = readCatalogueLimits(probeHome)
+      const hidden = new Set(readHiddenModels(probeHome) ?? [])
+      const withLimit = (models: CatalogModel[]): CatalogModel[] =>
+        models.map((model) => ({
+          ...model,
+          ...(limits?.has(model.id) ? { context: limits.get(model.id) } : {}),
+          ...(hidden.has(model.id) ? { hidden: true } : {}),
+        }))
       const catalog = createCatalog(
-        readCatalog(await ctx.storage.get(CATALOG_KEY)) ?? [...DEFAULT_CATALOG],
+        withLimit(disambiguateNames(readCatalog(await ctx.storage.get(CATALOG_KEY)) ?? [...DEFAULT_CATALOG])),
         async (next) => {
           await ctx.storage.set(CATALOG_KEY, serializeCatalog(next))
           await ctx.provider.reload()
@@ -238,8 +250,17 @@ export function createPlugin(dependencies: PluginDependencies = {}): VibePlugin 
           debug,
           mode: options.mode,
           catalog: catalog.find,
-          // Looks up which thinking levels each model offers, once, without sending any prompt.
-          onChatSession: discoverOnce(() => probeCatalog(probeClient, cwd, debug), catalog.update, debug),
+          // Looks up which thinking levels each model offers, once, without sending any prompt. Duplicate display
+          // names (the free and paid GLM 5.3 Flash are both "GLM 5.3 Flash (Mistral Hosted)") get distinct names so
+          // the picker shows which entry is which.
+          onChatSession: discoverOnce(
+            async () => {
+              const models = await probeCatalog(probeClient, cwd, debug)
+              return models ? withLimit(disambiguateNames(models)) : models
+            },
+            catalog.update,
+            debug,
+          ),
         },
       )
 

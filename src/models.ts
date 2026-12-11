@@ -46,6 +46,19 @@ export interface CatalogModel {
   thinking?: Thinking
   /** Context window in tokens, once `usage_update` reported it for this model. */
   context?: number
+  /**
+   * Set when a successful probe no longer lists the model: Vibe stopped offering it, so `toModel` hides it
+   * from OpenCode's model picker (selecting it would only fail with "Unknown model"). The entry itself is
+   * kept so a flaky probe can never lose it; a later probe that lists it again clears the flag.
+   */
+  stale?: boolean
+  /**
+   * Set when the user's own Vibe hides the model behind its `model_catalog_filter` (e.g. cohort-hidden free
+   * variants): the ACP session still offers it, so the entry stays resolvable for selections already made,
+   * but `toModel` keeps it out of OpenCode's model picker — from the user's side it is a model that does
+   * not exist. Recomputed from the experiment caches on every plugin start, so it can clear again.
+   */
+  hidden?: boolean
 }
 
 /** What `vibe-acp` 3.1.3 offered when this plugin was written. Replaced by what `session/new` reports. */
@@ -81,8 +94,11 @@ export function toModel(model: CatalogModel): Model.Info {
     })),
     time: { released: 0 },
     cost: [],
-    status: "active",
-    enabled: true,
+    // A model Vibe no longer lists stays registered but hidden: OpenCode's picker skips disabled models, and
+    // selecting it would fail anyway (Vibe answers "Unknown model"). A model the user's own Vibe filters out
+    // (`hidden`) is disabled the same way, but still exists — so it stays "active", not "deprecated".
+    status: model.stale ? "deprecated" : "active",
+    enabled: !model.stale && !model.hidden,
     // Output limit unknown: 0 means "not specified" in OpenCode (same as the Claude Agent provider).
     limit: { context: model.context ?? UNKNOWN_CONTEXT, output: 0 },
   }

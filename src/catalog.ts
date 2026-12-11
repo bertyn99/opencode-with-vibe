@@ -2,6 +2,13 @@ import type { CatalogModel, Thinking } from "./models"
 
 type Debug = (message: string, data?: unknown) => void
 
+/** A model's `stale` mark only exists while Vibe's probe agrees it is gone; re-listing clears it. */
+const withoutStale = (model: CatalogModel): CatalogModel => {
+  if (!model.stale) return model
+  const { stale: _dropped, ...rest } = model
+  return rest
+}
+
 /**
  * The model list shown in OpenCode. `update` is fire-and-forget (it runs next to a chat request): a failure to
  * persist or reload is logged, never thrown, and the in-memory list is only replaced when it actually changed.
@@ -15,16 +22,31 @@ export function createCatalog(initial: CatalogModel[], persist: (next: CatalogMo
   return {
     current: () => models,
     find: (id: string) => models.find((model) => model.id === id),
-    update: (next: readonly CatalogModel[]) => {
+    update: (next: readonly CatalogModel[], options: { authoritative?: boolean } = {}) => {
       if (next.length === 0 || JSON.stringify(next) === JSON.stringify(models)) return
-      // Safety net: a probe run against a reduced/empty home would otherwise drop models the user still has. Never
-      // drop an id the current catalog knows; adding models (a new Vibe release) is always allowed.
-      const dropped = models.filter((model) => !next.some((candidate) => candidate.id === model.id)).map((model) => model.id)
-      if (dropped.length > 0) {
+      // Safety net: a probe run against a reduced/empty home would otherwise drop models the user still has. When
+      // the probe ran against the user's real home (`authoritative`), its list is trusted instead: a model it no
+      // longer lists is marked `stale` — registered but hidden, recoverable when a later probe lists it again.
+      const known = new Set(next.map((candidate) => candidate.id))
+      const dropped = models.filter((model) => !known.has(model.id)).map((model) => model.id)
+      if (dropped.length > 0 && !options.authoritative) {
         debug?.(`catalog update rejected: would drop ${dropped.join(", ")}`)
         return
       }
-      apply([...next])
+      // Probe results carry no context window (ACP does not expose it), so keep what `usage_update` taught
+      // us about models that are still listed — otherwise every probe refresh resets them to the fallback size.
+      const merged = next.map((candidate) => {
+        const existing = models.find((model) => model.id === candidate.id)
+        if (existing === undefined) return candidate
+        const kept =
+          existing.context !== undefined && candidate.context === undefined
+            ? { ...candidate, context: existing.context }
+            : candidate
+        // A probe that lists a model again clears a stale mark from an earlier (possibly flaky) probe.
+        return existing.stale ? withoutStale(kept) : kept
+      })
+      for (const model of models) if (!known.has(model.id)) merged.push({ ...model, stale: true })
+      apply(merged)
     },
     /** Records the context window Vibe reported for a model (`usage_update.size`). */
     learn: (modelId: string, context: number) => {
@@ -71,6 +93,7 @@ export function serializeCatalog(models: readonly CatalogModel[]) {
       name: model.name,
       ...(model.thinking ? { thinking: { levels: [...model.thinking.levels], default: model.thinking.default } } : {}),
       ...(model.context !== undefined ? { context: model.context } : {}),
+      ...(model.stale ? { stale: true } : {}),
     })),
   }
 }

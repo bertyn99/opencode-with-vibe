@@ -127,12 +127,28 @@ export interface ConfigOptionUpdate {
   configOptions?: ConfigOption[]
 }
 
+/**
+ * `session_update: "plan"`: Vibe's whole todo list, re-sent in full on every change (no per-entry updates).
+ * vibe-acp 3.2.2 already filters `cancelled` entries out and clamps unknown statuses to `pending`.
+ */
+export interface PlanEntry {
+  content?: string
+  status?: "pending" | "in_progress" | "completed" | (string & {})
+  priority?: "low" | "medium" | "high" | (string & {})
+}
+
+export interface PlanUpdate {
+  sessionUpdate: "plan"
+  entries?: PlanEntry[]
+  _meta?: { effect_entry_id?: string }
+}
+
 /** Any other `session/update` (commands, session info, mode...). Ignored by this plugin. */
 export interface OtherUpdate {
   sessionUpdate: string
 }
 
-export type SessionUpdate = ToolCallUpdate | TextChunkUpdate | UsageUpdate | ConfigOptionUpdate | OtherUpdate
+export type SessionUpdate = ToolCallUpdate | TextChunkUpdate | UsageUpdate | ConfigOptionUpdate | PlanUpdate | OtherUpdate
 
 export interface PermissionOption {
   optionId: string

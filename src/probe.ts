@@ -7,6 +7,26 @@ export const findOption = (options: ConfigOption[] | undefined, id: string) =>
     (option) => option.id === id || option.category === id || (id === THINKING_CONFIG_ID && option.category === "thought_level"),
   )
 
+/**
+ * Vibe can list several models under one display name (e.g. `zai-glm-5-3-flash` and `zai-glm-5-3-flash-vibe-free`
+ * are both "GLM 5.3 Flash (Mistral Hosted)"), which OpenCode would show as two identical picker entries. The first
+ * model keeps its name; each later duplicate gets the part of its id that differs from the first one's id appended.
+ */
+export function disambiguateNames(models: readonly CatalogModel[]): CatalogModel[] {
+  const first = new Map<string, string>()
+  return models.map((model) => {
+    const baseId = first.get(model.name)
+    if (baseId === undefined) {
+      first.set(model.name, model.id)
+      return model
+    }
+    let shared = 0
+    while (shared < baseId.length && shared < model.id.length && baseId[shared] === model.id[shared]) shared++
+    const suffix = model.id.slice(shared).replace(/^[-_.\s]+/, "")
+    return { ...model, name: suffix ? `${model.name} (${suffix})` : `${model.name} (2)` }
+  })
+}
+
 /** The thinking levels in a `configOptions` list, if the current model has any. */
 export function thinkingOf(options: ConfigOption[] | undefined): Thinking | undefined {
   const option = findOption(options, THINKING_CONFIG_ID)

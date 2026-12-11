@@ -29,6 +29,9 @@ const sha = (value: string) => createHash("sha256").update(value).digest("hex")
 /** Whitespace-insensitive, so small re-serialisation differences by OpenCode do not read as an edit. */
 export const normalizeText = (text: string) => text.replace(/\s+/g, " ").trim()
 
+/** Prefix of the toolCallIds the converter invents for Vibe's `plan` updates (not real Vibe tool calls). */
+export const PLAN_CALL_PREFIX = "vibe-plan-"
+
 /** Canonical form of a tool input, whether it arrives as a JSON string (our stream) or a parsed value (OpenCode's echo). */
 export function toolInput(input: unknown) {
   if (typeof input === "string") {
@@ -77,7 +80,9 @@ export function assistantText(message: Extract<LanguageModelV3Message, { role: "
 
 function assistantTools(message: Extract<LanguageModelV3Message, { role: "assistant" }>): ToolIdentity[] {
   return message.content.flatMap((part) =>
-    part.type === "tool-call" ? [{ id: part.toolCallId, name: part.toolName, input: toolInput(part.input) }] : [],
+    part.type === "tool-call" && !part.toolCallId.startsWith(PLAN_CALL_PREFIX)
+      ? [{ id: part.toolCallId, name: part.toolName, input: toolInput(part.input) }]
+      : [],
   )
 }
 

@@ -27,6 +27,8 @@ export interface AcpClientOptions {
   env?: NodeJS.ProcessEnv
   /** Debug sink; only called when the plugin's `debug` option is on. */
   debug?: (message: string, data?: unknown) => void
+  /** Sees every routed `session/update`, including updates for sessions no prompt is listening to. */
+  onUpdate?: UpdateTap
   /** Smallest wait before respawning after a crash. */
   backoffMs?: number
   /** How long spawn + `initialize` may take before the child is killed. Default 60000. */
@@ -35,6 +37,8 @@ export interface AcpClientOptions {
 
 type Pending = { resolve: (value: unknown) => void; reject: (error: Error) => void; method: string }
 type UpdateListener = (update: SessionUpdate) => void
+/** Sees every routed `session/update`, including ones for sessions nobody listens to (e.g. right after `session/new`). */
+export type UpdateTap = (sessionId: string, update: SessionUpdate) => void
 export type PermissionOutcome = { outcome: "selected"; optionId: string } | { outcome: "cancelled" }
 
 const MAX_BACKOFF_MS = 10_000

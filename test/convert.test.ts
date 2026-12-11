@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import type { LanguageModelV3StreamPart } from "@ai-sdk/provider"
-import type { SessionUpdate } from "../src/acp/types"
+import type { PlanEntry, SessionUpdate } from "../src/acp/types"
 import { finishPart, mapUsage, normalizePath, UpdateConverter } from "../src/convert"
 
 const text = (value: string): SessionUpdate => ({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: value } })
@@ -101,6 +101,56 @@ describe("UpdateConverter", () => {
       { sessionUpdate: "user_message_chunk", content: { type: "text", text: "echo" } } as SessionUpdate,
       { sessionUpdate: "session_info_update" },
     ])).toEqual([])
+  })
+
+  describe("plan updates", () => {
+    const plan = (entries: PlanEntry[]): SessionUpdate => ({ sessionUpdate: "plan", entries })
+    const call = (parts: LanguageModelV3StreamPart[]) => parts.find((part) => part.type === "tool-call") as any
+    const result = (parts: LanguageModelV3StreamPart[]) => parts.find((part) => part.type === "tool-result") as any
+
+    test("a plan becomes a synthetic, already-completed todowrite call", () => {
+      const parts = feed([plan([{ content: "read files", status: "completed", priority: "high" }])])
+      expect(kinds(parts)).toEqual([
+        "tool-input-start", "tool-input-delta", "tool-input-end", "tool-call", "tool-result",
+      ])
+      expect(call(parts)).toMatchObject({ toolName: "todowrite", providerExecuted: true, dynamic: true })
+      expect(JSON.parse(call(parts).input)).toEqual({
+        todos: [{ id: "vibe-plan-0", content: "read files", status: "completed", priority: "high" }],
+      })
+      expect(result(parts)).toMatchObject({ toolName: "todowrite", result: { todos: [{ id: "vibe-plan-0", content: "read files", status: "completed", priority: "high" }] } })
+    })
+
+    test("unknown statuses clamp to pending; unknown priorities are dropped", () => {
+      const todos = JSON.parse(call(feed([plan([{ content: "a", status: "cancelled" }, { content: "b", status: "weird", priority: "urgent" }])])).input).todos
+      expect(todos).toEqual([
+        { id: "vibe-plan-0", content: "a", status: "pending" },
+        { id: "vibe-plan-1", content: "b", status: "pending" },
+      ])
+    })
+
+    test("entries without content are dropped; an emptied or empty plan still emits one call", () => {
+      const parts = feed([plan([{ content: "", status: "completed" }])])
+      expect(JSON.parse(call(parts).input).todos).toEqual([])
+    })
+
+    test("vibe re-sends the plan on every change: an identical list emits nothing, any change re-emits the whole list", () => {
+      const converter = new UpdateConverter()
+      const first = converter.push(plan([{ content: "a", status: "pending" }]))
+      expect(converter.push(plan([{ content: "a", status: "pending" }]))).toEqual([])
+      const changed = converter.push(plan([{ content: "a", status: "completed" }]))
+      expect(changed.filter((part) => part.type === "tool-call")).toHaveLength(1)
+      expect(JSON.parse(call(changed).input).todos).toEqual([{ id: "vibe-plan-0", content: "a", status: "completed" }])
+      expect(first.filter((part) => part.type === "tool-call")).toHaveLength(1)
+    })
+
+    test("an open text block is closed before the plan call; later text starts a new block", () => {
+      const parts = feed([text("before"), plan([{ content: "a", status: "pending" }]), text("after")])
+      expect(kinds(parts)).toEqual([
+        "text-start", "text-delta", "text-end",
+        "tool-input-start", "tool-input-delta", "tool-input-end", "tool-call", "tool-result",
+        "text-start", "text-delta", "text-end",
+      ])
+    })
   })
 })
 

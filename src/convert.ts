@@ -1,8 +1,8 @@
 import type { JSONValue, LanguageModelV3StreamPart, LanguageModelV3Usage } from "@ai-sdk/provider"
 import { contentText } from "./acp/content"
-import type { PromptResult, PromptUsage, SessionUpdate, ToolCallUpdate, UsageUpdate } from "./acp/types"
+import type { PlanUpdate, PromptResult, PromptUsage, SessionUpdate, ToolCallUpdate, UsageUpdate } from "./acp/types"
 import { canonical } from "./sync/canonical"
-import type { ToolIdentity } from "./sync/fingerprint"
+import { PLAN_CALL_PREFIX, type ToolIdentity } from "./sync/fingerprint"
 
 type Part = LanguageModelV3StreamPart
 type Finish = Extract<Part, { type: "finish" }>
@@ -20,6 +20,7 @@ export class UpdateConverter {
   private text: string | undefined
   private reasoning: string | undefined
   private tools = new Map<string, { name: string; resulted: boolean }>()
+  private planInput: string | undefined
 
   constructor(private readonly options: ConverterOptions = {}) {}
 
@@ -33,6 +34,8 @@ export class UpdateConverter {
       case "tool_call":
       case "tool_call_update":
         return this.tool(update as ToolCallUpdate)
+      case "plan":
+        return this.plan(update as PlanUpdate)
       case "usage_update": {
         const size = (update as UsageUpdate).size
         if (typeof size === "number" && Number.isFinite(size) && size > 0) this.options.onContext?.(size)
@@ -77,6 +80,41 @@ export class UpdateConverter {
     const id = this.reasoning
     this.reasoning = undefined
     return [{ type: "reasoning-end", id }]
+  }
+
+  /**
+   * `session_update: "plan"` carries Vibe's whole todo list, re-sent in full on every change. OpenCode's
+   * timeline renders todos from the last completed `todowrite` tool call, by that exact name (when the
+   * experimental `todo` flag opts in to rendering), so each changed plan becomes a synthetic
+   * provider-executed `todowrite` call that is already done.
+   */
+  private plan(update: PlanUpdate): Part[] {
+    const todos = (update.entries ?? []).flatMap((entry, index) => {
+      if (!entry.content) return []
+      return [
+        {
+          id: `${PLAN_CALL_PREFIX}${index}`,
+          content: entry.content,
+          status: entry.status === "in_progress" || entry.status === "completed" ? entry.status : "pending",
+          ...(entry.priority === "low" || entry.priority === "medium" || entry.priority === "high"
+            ? { priority: entry.priority }
+            : {}),
+        },
+      ]
+    })
+    const input = JSON.stringify({ todos })
+    // Vibe re-sends the plan on every change, touched or not; only a changed list deserves a new call.
+    if (input === this.planInput) return []
+    this.planInput = input
+    const id = `${PLAN_CALL_PREFIX}${this.seq++}`
+    return [
+      ...this.close(),
+      { type: "tool-input-start", id, toolName: "todowrite", providerExecuted: true, dynamic: true },
+      { type: "tool-input-delta", id, delta: input },
+      { type: "tool-input-end", id },
+      { type: "tool-call", toolCallId: id, toolName: "todowrite", input, providerExecuted: true, dynamic: true },
+      { type: "tool-result", toolCallId: id, toolName: "todowrite", result: { todos }, dynamic: true },
+    ]
   }
 
   private tool(update: ToolCallUpdate): Part[] {
