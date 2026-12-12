@@ -449,6 +449,9 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     }
     case "session/resume": {
       if (control().failResume) return fail(id, -32000, "resume exploded")
+      if (control().resumeBusy)
+        // The real vibe-acp message when another live process holds the conversation's lease (-31011).
+        return fail(id, -31011, "This session is open in another Vibe window. Close it there, then try again.")
       if (control().resumeEnded) return fail(id, -31013, "Session ended")
       // A resumed conversation keeps its history but starts from the default model and thinking level.
       const previous = disk[params.sessionId]

@@ -4,6 +4,7 @@ import { contentText } from "./acp/content"
 import {
   AcpRpcError,
   SESSION_ENDED_CODE,
+  SESSION_OPEN_ELSEWHERE_CODE,
   type AcpMcpServer,
   type ConfigOption,
   type ConfigOptionUpdate,
@@ -342,11 +343,19 @@ export class VibeSessions {
         this.client.running && live?.acpSessionId === record.acpSessionId && live.generation === this.client.generation
       if (!usable) {
         // The old conversation keeps working in its own directory, so a changed cwd just starts a new one.
-        if (record.cwd !== this.options.cwd) decision = { kind: "fresh", reason: "diverged" }
-        else if ((await this.reattach(sessionID, record)) === "ok") reattached = true
-        else {
+        if (record.cwd !== this.options.cwd) {
           decision = { kind: "fresh", reason: "diverged" }
           recordGone = true
+        } else {
+          const status = await this.reattach(sessionID, record)
+          if (status === "ok") reattached = true
+          else {
+            // "busy": the conversation is leased by another OpenCode instance working on this session.
+            // The turn still goes ahead on a fresh conversation replayed from OpenCode's own transcript,
+            // and the other instance keeps its (still-live) conversation untouched.
+            decision = { kind: "fresh", reason: status === "busy" ? "elsewhere" : "diverged" }
+            recordGone = true
+          }
         }
       }
     }
@@ -496,8 +505,10 @@ export class VibeSessions {
    * After a restart (or idle close) the conversation still lives on disk in Vibe; resume it.
    * Vibe answers `-32602 Session not found` (or `-31013` Session ended since 3.2.2) for an id it no longer has,
    * so no listing has to be searched; any other failure throws a retryable error and changes nothing.
+   * `-31011` (the conversation's lease is held by another live process — a second OpenCode instance working on
+   * the same session) is reported as `"busy"`: recoverable, but only by starting a fresh conversation.
    */
-  private async reattach(sessionID: string, record: SessionRecord): Promise<"ok" | "missing"> {
+  private async reattach(sessionID: string, record: SessionRecord): Promise<"ok" | "missing" | "busy"> {
     let setup: Partial<SessionSetup> | undefined
     try {
       // vibe-acp 3.2.2 answers with the resumed modes/configOptions; older builds answer `{}`.
@@ -508,6 +519,7 @@ export class VibeSessions {
       })
     } catch (error) {
       if (sessionNotFound(error) || sessionEnded(error)) return "missing"
+      if (sessionOpenElsewhere(error)) return "busy"
       throw this.unverified("resume failed", error)
     }
     const live: Live = {
@@ -648,6 +660,16 @@ function sessionEnded(error: unknown) {
   return error instanceof AcpRpcError && error.code === SESSION_ENDED_CODE
 }
 
+/**
+ * `-31011`: the conversation's lease is held by another live process — a second OpenCode instance
+ * (second window, a terminal `opencode run -s`, a not-yet-exited predecessor) that still has this
+ * session's conversation open. The plugin keeps conversations open for 15 minutes after their last
+ * turn, so this is the normal state while two instances overlap on one session.
+ */
+function sessionOpenElsewhere(error: unknown) {
+  return error instanceof AcpRpcError && error.code === SESSION_OPEN_ELSEWHERE_CODE
+}
+
 function continued(prompt: LanguageModelV3Prompt, groups: readonly Group[], decision: Extract<Decision, { kind: "continue" }>): Rendered {
   return userContent(prompt.slice(groups[decision.from]!.start))
 }
@@ -666,6 +688,8 @@ function describeReason(reason: string) {
       return "no earlier Vibe conversation for this session"
     case "diverged":
       return "history changed (revert, edit, compaction or another model replied) or the earlier conversation is gone"
+    case "elsewhere":
+      return "the earlier conversation is open in another OpenCode instance, so a fresh Vibe conversation was started from this session's transcript"
     case "no-new-input":
       return "prompt has no new user input"
     default:

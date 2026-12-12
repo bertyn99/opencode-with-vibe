@@ -26,7 +26,7 @@ export interface SessionRecord {
 
 export type Decision =
   /** No usable conversation: create one and replay the prompt as text. */
-  | { kind: "fresh"; reason: "no-record" | "diverged" | "no-new-input" | "unexpected-groups" }
+  | { kind: "fresh"; reason: "no-record" | "diverged" | "no-new-input" | "unexpected-groups" | "elsewhere" }
   /** The recorded conversation is a prefix: send only `groups[from..]` (all user messages). */
   | { kind: "continue"; from: number }
 

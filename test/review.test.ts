@@ -112,6 +112,32 @@ describe("C2: reattach failures never destroy the earlier conversation", () => {
     return { env, store, first, second, prompt, before, logs }
   }
 
+  test("the conversation is leased by another instance (-31011): the turn replays into a fresh conversation and the busy one is left alone", async () => {
+    const { env, store, first, second, prompt, before } = await afterRestart({ resumeBusy: true })
+    const two = await run(second.model(), prompt)
+    // The turn itself succeeds — a second OpenCode instance must never fail this session's next prompt.
+    expect(two.text).toBeTruthy()
+    expect(second.outcomes[0]!.mode).toBe("fresh")
+    expect(second.outcomes[0]!.acpSessionId).not.toBe(first.outcomes[0]!.acpSessionId)
+    // The replay carries the transcript so the fresh conversation keeps the context.
+    const sent = promptTexts(env).at(-1)!
+    expect(sent).toContain("<conversation-history>")
+    expect(sent).toContain("[user]\nhello")
+    // The leased conversation is not closed and the record points at the replacement only after it worked.
+    expect(methods(env, "session/close")).toHaveLength(0)
+    expect((store.data.get("session:ses_1") as any).acpSessionId).toBe(second.outcomes[0]!.acpSessionId)
+
+    // The replacement conversation (not the leased one) resumes once nothing holds it any more.
+    setControl(env, {})
+    const third = setup(env, store)
+    const resumed = await run(
+      third.model(),
+      [...prompt, assistant(two.text), user("back")],
+    )
+    expect(resumed.text).toBe("ok-2")
+    expect(third.outcomes[0]!.mode).toBe("reattached")
+  })
+
   test("resume fails for a reason other than 'not found': retryable error, record and conversation untouched, retry succeeds", async () => {
     const { env, store, first, second, prompt, before } = await afterRestart({ failResume: true })
     const failed = await run(second.model(), prompt)

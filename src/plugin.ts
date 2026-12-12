@@ -14,7 +14,7 @@ import { readCatalogueLimits, readHiddenModels } from "./home-catalog"
 import { AGENT_HEADER, KIND_HEADER, PROVIDER_ID as MODEL_PROVIDER, SESSION_HEADER, VibeLanguageModel } from "./model"
 import { DEFAULT_CATALOG, PROVIDER_ID, PROVIDER_NAME, PROVIDER_PACKAGE, toModel, type CatalogModel } from "./models"
 import { probeCatalog, disambiguateNames } from "./probe"
-import { cpSync, existsSync, mkdtempSync, rmSync, statSync } from "node:fs"
+import { chmodSync, cpSync, existsSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 import { install, peek, resolve, runtimeKey, type Runtime } from "./runtime"
@@ -166,6 +166,37 @@ export function toAcpMcpServers(entries: readonly (readonly [string, McpServerLi
     }
   }
   return servers
+}
+
+/**
+ * Removes a mirrored probe home. Vibe copies read-only entries into it (mode-500 directories and mode-400
+ * files under `logs/session/plugins/`), which plain `rmSync` cannot unlink (EACCES) — a failure that used to
+ * kill the whole plugin cleanup. Grant the owner write bits and retry once; whatever still fails is logged
+ * and left behind (a temp dir, swept by the OS eventually) instead of breaking dispose.
+ */
+export function removeProbeHome(home: string, debug?: (message: string, data?: unknown) => void) {
+  try {
+    rmSync(home, { recursive: true, force: true })
+    return
+  } catch {
+    // fall through to the granting pass
+  }
+  try {
+    chmodTree(home)
+    rmSync(home, { recursive: true, force: true })
+  } catch (error) {
+    debug?.("probe home cleanup failed (left behind)", String(error))
+  }
+}
+
+/** Grants the owner read/write/execute on everything under `root`, best effort. */
+function chmodTree(root: string) {
+  chmodSync(root, 0o700)
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    const path = join(root, entry.name)
+    if (entry.isDirectory()) chmodTree(path)
+    else chmodSync(path, 0o600)
+  }
 }
 
 export interface PluginDependencies {
@@ -459,7 +490,7 @@ export function createPlugin(dependencies: PluginDependencies = {}): VibePlugin 
           clientIo?.dispose()
           sessions.dispose()
           await Promise.allSettled([client.dispose(), probeClient.dispose()])
-          if (ownedProbeHome) rmSync(ownedProbeHome, { recursive: true, force: true })
+          if (ownedProbeHome) removeProbeHome(ownedProbeHome, debug)
         },
       }
       // From here on this generation owns the project's runtime; the previous one (if any) is retired.
