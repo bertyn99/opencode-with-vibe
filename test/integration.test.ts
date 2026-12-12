@@ -44,8 +44,12 @@ describe("stream mapping through the language model", () => {
       "finish",
     ])
     expect(parts.filter((part) => part.type === "tool-call")).toHaveLength(1)
-    const result = parts.find((part) => part.type === "tool-result")
-    expect(result).toMatchObject({ toolName: "vibe_bash", result: { title: "bash: cat a.txt", diffs: [{ path: "C:\\work\\a.txt" }] } })
+    const result = parts.find((part) => part.type === "tool-result") as any
+    // The bash view's name, and the diff item rendered as a unified patch in the result text
+    expect(result.toolName).toBe("bash")
+    expect(result.result).toMatchObject({ type: "text" })
+    expect(result.result.value).toContain("Index: C:\\work\\a.txt")
+    expect(result.result.value).toContain("+hi")
     expect(result).not.toHaveProperty("isError", true)
     expect(parts[1]).toEqual({ type: "response-metadata", modelId: "zai-glm-5-3" })
     // vibe counts the cached reads inside inputTokens (100), and reports no separate thought tokens

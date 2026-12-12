@@ -55,7 +55,7 @@ describe("todo / plan end-to-end", () => {
     expect(one.text).toBe("before after")
 
     const toolNames = one.parts.filter((p) => p.type === "tool-call").map((p: any) => p.toolName)
-    expect(toolNames).toEqual(["todowrite", "vibe_bash", "todowrite"])
+    expect(toolNames).toEqual(["todowrite", "bash", "todowrite"])
 
     const two = await run(model(), [user("script:plan-mixed"), echoReply(one.parts), user("follow up")])
     expect(two.text).toBe("ok-2")

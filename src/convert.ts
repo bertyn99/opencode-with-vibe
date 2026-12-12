@@ -1,8 +1,9 @@
 import type { JSONValue, LanguageModelV3StreamPart, LanguageModelV3Usage } from "@ai-sdk/provider"
 import { contentText } from "./acp/content"
 import type { PlanUpdate, PromptResult, PromptUsage, SessionUpdate, ToolCallUpdate, UsageUpdate } from "./acp/types"
+import { filePatch } from "./diff"
 import { canonical } from "./sync/canonical"
-import { PLAN_CALL_PREFIX, type ToolIdentity } from "./sync/fingerprint"
+import { PLAN_CALL_PREFIX, toolInput, type ToolIdentity } from "./sync/fingerprint"
 
 type Part = LanguageModelV3StreamPart
 type Finish = Extract<Part, { type: "finish" }>
@@ -127,7 +128,9 @@ export class UpdateConverter {
       const name = toolName(update)
       known = { name, resulted: false }
       this.tools.set(update.toolCallId, known)
-      const input = JSON.stringify(update.rawInput ?? {})
+      // The same input the timeline view for this tool reads under other names; a faithful copy of
+      // Vibe's input would render the row unnamed (see `streamInput`).
+      const input = streamInput(update)
       parts.push(
         { type: "tool-input-start", id: update.toolCallId, toolName: name, providerExecuted: true, dynamic: true },
         { type: "tool-input-delta", id: update.toolCallId, delta: input },
@@ -197,7 +200,35 @@ export function mapUsage(usage: PromptUsage | undefined): LanguageModelV3Usage {
 
 /** Identity of a tool call as it is streamed to OpenCode, for matching OpenCode's echo of it later. */
 export function toolIdentity(update: ToolCallUpdate): ToolIdentity {
-  return { id: update.toolCallId, name: toolName(update), input: canonical(update.rawInput ?? {}) }
+  return { id: update.toolCallId, name: toolName(update), input: streamInput(update) }
+}
+
+/**
+ * The input OpenCode stores and shows for a call: Vibe's own, but with the fields the matching timeline view reads
+ * under another name. The file views read the file from `path`, the subagent row titles itself from `agent` and
+ * `description` (Vibe's spawn calls them `name` and `message`/`task`/`prompt`), and the skill view reads `id` —
+ * a faithful input would render as an unnamed row.
+ */
+function streamInput(update: ToolCallUpdate): string {
+  const raw = update.rawInput
+  const base = update._meta?.tool_name ?? update.kind
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return canonical(toolInput(raw))
+  const input: Record<string, unknown> = { ...(raw as Record<string, unknown>) }
+  if (input.path === undefined) {
+    if (typeof input.file_path === "string") input.path = input.file_path
+    else if (typeof input.filePath === "string") input.path = input.filePath
+  }
+  if (base === "agents.spawn") {
+    if (input.agent === undefined && typeof input.name === "string") input.agent = input.name
+    if (input.description === undefined) {
+      const message =
+        typeof input.message === "string" ? input.message : typeof input.task === "string" ? input.task : typeof input.prompt === "string" ? input.prompt : undefined
+      const firstLine = message?.split("\n")[0]?.trim()
+      if (firstLine) input.description = firstLine.slice(0, 120)
+    }
+  }
+  if (base === "skill" && input.id === undefined && typeof input.name === "string") input.id = input.name
+  return canonical(input)
 }
 
 /**
@@ -206,7 +237,22 @@ export function toolIdentity(update: ToolCallUpdate): ToolIdentity {
  */
 export function toolName(update: ToolCallUpdate) {
   const base = update._meta?.tool_name ?? update.kind ?? "tool"
-  return `vibe_${base.replace(/[^a-zA-Z0-9_-]/g, "_")}`
+  return NATIVE_NAMES[base] ?? `vibe_${base.replace(/[^a-zA-Z0-9_-]/g, "_")}`
+}
+
+/**
+ * OpenCode's timeline picks a tool view by exact tool name and falls back to plain text for any name it does not
+ * know, so every Vibe tool whose view works from the input we can alias is streamed under that view's name
+ * (`bash` also works: OpenCode aliases it to `shell` itself). Only views we can feed are named: without
+ * `metadata.files` — which Vibe's provider-executed tools can never supply — the `edit` view hides the body, and
+ * the search views never show output, so those keep the `vibe_` prefix and render as text with their results in it.
+ */
+const NATIVE_NAMES: Record<string, string> = {
+  bash: "bash",
+  read_file: "read",
+  write_file: "write",
+  skill: "skill",
+  "agents.spawn": "subagent",
 }
 
 /** `/C:/Users/me/x` (URI-style path) becomes `C:\Users\me\x`. */
@@ -215,57 +261,57 @@ export function normalizePath(path: string) {
   return match ? `${match[1]}\\${match[2]!.replace(/\//g, "\\")}` : path
 }
 
-function toolResult(update: ToolCallUpdate) {
+/**
+ * A tool result as OpenCode stores it: text, not an envelope. A `{type: "json", value}` result would be kept whole
+ * and its `text` shown escaped inside the JSON, so the body OpenCode renders is written as text here.
+ */
+function toolResult(update: ToolCallUpdate): NonNullable<JSONValue> {
+  return { type: "text", value: truncateText(resultText(update)) as string }
+}
+
+/** What the call printed: its content chunks and edit patches, else the raw output a shell left behind, else the title. */
+function resultText(update: ToolCallUpdate) {
   const text: string[] = []
-  const diffs: { path?: string; newText?: string; oldText?: string }[] = []
+  // `rawOutput.occurrences[i]` is the i-th changed region: the 1-based line it started on before and after the edit.
+  const starts = lineStarts(update.rawOutput)
+  let region = 0
   for (const item of update.content ?? []) {
-    if (item.type === "diff") {
-      const diff = item as { path?: string; newText?: string; oldText?: string | null }
-      diffs.push({
-        ...(diff.path ? { path: normalizePath(diff.path) } : {}),
-        ...(diff.newText !== undefined ? { newText: diff.newText } : {}),
-        ...(diff.oldText ? { oldText: diff.oldText } : {}),
-      })
-    } else if (item.type === "content") {
+    if (item.type === "content") {
       const inner = (item as { content?: { text?: string } }).content
       if (inner?.text) text.push(inner.text)
+    } else if (item.type === "diff") {
+      const diff = item as { path?: string; newText?: string | null; oldText?: string | null }
+      const start = starts[region++]
+      if (diff.path) {
+        const patch = filePatch(normalizePath(diff.path), diff.oldText, diff.newText, start?.startLine, start?.newStartLine)
+        if (patch) text.push(patch.trimEnd())
+      }
     }
   }
-  const locations = (update.locations ?? []).flatMap((location) => (location.path ? [normalizePath(location.path)] : []))
-  return truncate({
-    title: update.title?.replace(/(^|\s)\/([A-Za-z]:[\\/])/g, "$1$2"),
-    status: update.status,
-    ...(text.length ? { text: text.join("\n") } : {}),
-    ...(diffs.length ? { diffs } : {}),
-    ...(locations.length ? { locations } : {}),
-    ...(update.rawOutput !== undefined && !isEmptyObject(update.rawOutput) ? { output: dedupe(update.rawOutput, text) } : {}),
-  }) as NonNullable<JSONValue>
+  if (text.length) return text.join("\n")
+  // A failure usually has no content of its own: what Vibe reports is the error object, and it is all there is.
+  if (update.status === "failed" && update.rawOutput !== undefined) return JSON.stringify(update.rawOutput)
+  const raw = update.rawOutput
+  if (raw && typeof raw === "object" && !Array.isArray(raw))
+    for (const key of ["output", "stdout", "stderr"]) {
+      const value = (raw as Record<string, unknown>)[key]
+      if (typeof value === "string" && value) return value
+    }
+  return update.title?.replace(/(^|\s)\/([A-Za-z]:[\\/])/g, "$1$2") ?? ""
 }
 
-/** Vibe repeats a command's stdout in both `content` and `rawOutput.stdout`/`output`; keep only the structured extras. */
-function dedupe(raw: unknown, text: readonly string[]) {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw
-  const { stdout, stderr, output, ...rest } = raw as Record<string, unknown>
-  const duplicated = (value: unknown) => typeof value === "string" && (value === "" || text.includes(value))
-  const extras: Record<string, unknown> = {}
-  if (!duplicated(stdout)) extras.stdout = stdout
-  if (!duplicated(stderr)) extras.stderr = stderr
-  if (!duplicated(output)) extras.output = output
-  return { ...extras, ...rest }
+/** `rawOutput.occurrences[i]` is the i-th changed region: the 1-based line it started on before and after the edit. */
+function lineStarts(raw: unknown) {
+  const occurrences =
+    raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as { occurrences?: unknown }).occurrences : undefined
+  if (!Array.isArray(occurrences)) return []
+  return occurrences.map((entry) => {
+    const value = entry && typeof entry === "object" ? (entry as Record<string, unknown>) : {}
+    return { startLine: lineNumber(value.startLine), newStartLine: lineNumber(value.newStartLine) }
+  })
 }
 
-const isEmptyObject = (value: unknown) =>
-  typeof value === "object" && value !== null && !Array.isArray(value) && Object.keys(value).length === 0
+const lineNumber = (value: unknown) => (typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined)
 
-function truncate(value: unknown): unknown {
-  if (typeof value === "string")
-    return value.length > MAX_STRING ? `${value.slice(0, MAX_STRING)}… [truncated ${value.length - MAX_STRING} chars]` : value
-  if (Array.isArray(value)) return value.map(truncate)
-  if (value && typeof value === "object")
-    return Object.fromEntries(
-      Object.entries(value)
-        .filter(([, item]) => item !== undefined)
-        .map(([key, item]) => [key, truncate(item)]),
-    )
-  return value
-}
+const truncateText = (text: string) =>
+  text.length > MAX_STRING ? `${text.slice(0, MAX_STRING)}… [truncated ${text.length - MAX_STRING} chars]` : text

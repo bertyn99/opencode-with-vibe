@@ -45,9 +45,9 @@ describe("UpdateConverter", () => {
     expect(parts.filter((part) => part.type === "tool-result")).toHaveLength(1)
   })
 
-  test("tool call is provider-executed, named from `_meta.tool_name`, with JSON input from rawInput", () => {
+  test("tool call is provider-executed, named from `_meta.tool_name`, with canonical input from rawInput", () => {
     const call = feed([tool("in_progress")]).find((part) => part.type === "tool-call")
-    expect(call).toMatchObject({ toolName: "vibe_bash", providerExecuted: true, input: '{"command":"cat a.txt"}' })
+    expect(call).toMatchObject({ toolName: "bash", providerExecuted: true, input: '{"command":"cat a.txt"}' })
   })
 
   test("tool name falls back to kind when _meta is absent, and is sanitised", () => {
@@ -64,28 +64,72 @@ describe("UpdateConverter", () => {
     expect(kinds(feed([tool("completed")])).slice(-2)).toEqual(["tool-call", "tool-result"])
   })
 
-  test("result carries title, text, normalised paths and drops duplicated output", () => {
+  test("result is text: the content chunks, followed by a unified diff for each diff item", () => {
     const result = feed([
       tool("completed", {
         title: "File /C:/work/a.txt",
-        locations: [{ path: "/C:/work/a.txt" }],
         rawOutput: { stdout: "same\n", stderr: "", output: "", truncated: false, exit_code: 0 },
         content: [
           { type: "content", content: { type: "text", text: "same\n" } },
           { type: "diff", path: "/C:/work/a.txt", newText: "hi\n" },
         ],
       }),
-    ]).find((part) => part.type === "tool-result")
-    expect(result).toMatchObject({
-      result: {
-        title: "File C:/work/a.txt",
-        text: "same\n",
-        diffs: [{ path: "C:\\work\\a.txt", newText: "hi\n" }],
-        locations: ["C:\\work\\a.txt"],
-        // stdout repeats the content text and output is empty, so only the structured extras survive
-        output: { truncated: false, exit_code: 0 },
-      },
-    })
+    ]).find((part) => part.type === "tool-result") as any
+    // The stdout repeats the content text, so only the content is shown; the diff becomes a patch in the text.
+    const value = result.result.value as string
+    expect(value.startsWith("same\n")).toBe(true)
+    expect(value).toContain("Index: C:\\work\\a.txt")
+    expect(value).toContain("@@ -0,0 +1,1 @@\n+hi")
+  })
+
+  test("diff hunks take their line numbers from the occurrences in rawOutput", () => {
+    const result = feed([
+      tool("completed", {
+        rawOutput: { occurrences: [{ startLine: 4, newStartLine: 7 }] },
+        content: [{ type: "diff", path: "/C:/work/a.txt", oldText: "a\nb\n", newText: "a\nc\n" }],
+      }),
+    ]).find((part) => part.type === "tool-result") as any
+    expect(result.result.value).toContain("@@ -4,2 +7,2 @@\n a\n-b\n+c")
+  })
+
+  test("a failed tool's error object becomes the result text when there is no content", () => {
+    const result = feed([
+      tool("in_progress"),
+      tool("failed", { rawOutput: { code: -32000, message: "boom" } }),
+    ]).find((part) => part.type === "tool-result") as any
+    expect(result.result.value).toContain("boom")
+  })
+
+  test("subagent input is aliased (`name` to `agent`, first line of the message to `description`)", () => {
+    const call = feed([
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "s1",
+        title: "Spawning",
+        kind: "agent",
+        status: "in_progress",
+        rawInput: { name: "researcher", message: "Find the answer\nsecond line" },
+        _meta: { tool_name: "agents.spawn" },
+      } as SessionUpdate,
+    ]).find((part) => part.type === "tool-call") as any
+    expect(call.toolName).toBe("subagent")
+    expect(JSON.parse(call.input)).toMatchObject({ agent: "researcher", description: "Find the answer", name: "researcher" })
+  })
+
+  test("write_file maps to the write view and `file_path` is aliased to `path`", () => {
+    const call = feed([
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "w1",
+        title: "Write",
+        kind: "edit",
+        status: "in_progress",
+        rawInput: { file_path: "/C:/work/a.txt", content: "hi\n" },
+        _meta: { tool_name: "write_file" },
+      } as SessionUpdate,
+    ]).find((part) => part.type === "tool-call") as any
+    expect(call.toolName).toBe("write")
+    expect(JSON.parse(call.input)).toMatchObject({ path: "/C:/work/a.txt" })
   })
 
   test("huge outputs are truncated", () => {
