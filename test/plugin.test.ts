@@ -21,8 +21,8 @@ function host(options: Parameters<typeof createHost>[0] = {}, env = fakeEnv(), s
 }
 
 describe("server entrypoint", () => {
-  test("server.ts re-exports the default opencode-with-vibe plugin", () => {
-    expect(defaultPlugin.id).toBe("opencode-with-vibe")
+  test("server.ts re-exports the default @yggdraz/opencode-vibe-acp plugin", () => {
+    expect(defaultPlugin.id).toBe("@yggdraz/opencode-vibe-acp")
     expect(typeof defaultPlugin.setup).toBe("function")
   })
 })
@@ -115,7 +115,7 @@ describe("plugin setup & provider registration", () => {
     }
     await expect(plugin.setup(ctx)).rejects.toThrow("boom")
     expect(opencode.mcpDisposeCount).toBe(1)
-    expect(peek(runtimeKey("opencode-with-vibe", opencode.directory))).toBeUndefined()
+    expect(peek(runtimeKey("@yggdraz/opencode-vibe-acp", opencode.directory))).toBeUndefined()
   })
 })
 

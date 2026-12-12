@@ -1,4 +1,4 @@
-# opencode-with-vibe
+# @yggdraz/opencode-vibe-acp
 
 An [OpenCode](https://opencode.ai) plugin that adds **Mistral Vibe** as a model provider (`vibe/...`) by the official
 **`vibe-acp`** binary over the [Agent Client Protocol](https://agentclientprotocol.com). OpenCode **v2** only.
@@ -25,14 +25,14 @@ Other plugins emulate API calls, so they will eventually get banned. This plugin
 ```json
 {
   // ...
-  "plugins": ["opencode-with-vibe"]
+  "plugins": ["@yggdraz/opencode-vibe-acp"]
   // ...
 }
 ```
 
 ### Options
 
-Options go under the plugin entry in `opencode.jsonc` (`{ "package": "opencode-with-vibe", "options": { ... } }`).
+Options go under the plugin entry in `opencode.jsonc` (`{ "package": "@yggdraz/opencode-vibe-acp", "options": { ... } }`).
 
 | Option       | Type                            | Default | Meaning                                                                                                                             |
 | ------------ | ------------------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------- |
@@ -41,7 +41,7 @@ Options go under the plugin entry in `opencode.jsonc` (`{ "package": "opencode-w
 | `mode`       | `string`                        | unset   | Default Vibe session mode applied on new and resumed conversations (`ask`, `accept-edits`, `smart-approve`, `auto-approve`)          |
 | `titleModel` | `string`                        | unset   | Route title generation to this Vibe model id instead of the active chat model                                                        |
 | `probeHome`  | `string`                        | unset   | Vibe home directory used by the model-discovery probe only. By default the real `~/.vibe` is mirrored into a temp dir (volatile entries excluded), so probing never mutates your real config |
-| `debug`      | `boolean`                       | `false` | Log ACP traffic, extension notifications and internal decisions to stderr (`[opencode-with-vibe] …`)                                 |
+| `debug`      | `boolean`                       | `false` | Log ACP traffic, extension notifications and internal decisions to stderr (`[@yggdraz/opencode-vibe-acp] …`)                                 |
 
 `vibe-acp` takes no arguments; it is started in the project directory and inherits your existing Vibe sign-in. The
 plugin never calls `authenticate`, because the CLI is already logged in.

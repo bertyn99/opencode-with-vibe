@@ -135,7 +135,7 @@ describe("a plugin reload", () => {
       throw new Error("host refused the hook")
     }
     await expect(plugin.setup(ctx)).rejects.toThrow(/host refused the hook/)
-    expect(peek(runtimeKey("opencode-with-vibe", opencode.directory))).toBeUndefined()
+    expect(peek(runtimeKey("@yggdraz/opencode-vibe-acp", opencode.directory))).toBeUndefined()
     expect(opencode.clients[0]!.running).toBe(false)
   })
 

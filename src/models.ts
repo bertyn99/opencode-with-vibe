@@ -3,7 +3,7 @@ import type { Model } from "@opencode/plugin"
 export const PROVIDER_ID = "vibe"
 export const PROVIDER_NAME = "Mistral Vibe"
 /** `aisdk:` marks the package as an in-process AI SDK provider; the name itself is only a tag. */
-export const PROVIDER_PACKAGE = "aisdk:opencode-with-vibe"
+export const PROVIDER_PACKAGE = "aisdk:@yggdraz/opencode-vibe-acp"
 
 /**
  * The key variant settings use, e.g. `{ "thoughtLevel": "medium" }`. This is an OpenCode *variant settings* key, not

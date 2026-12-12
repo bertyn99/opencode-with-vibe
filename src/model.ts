@@ -30,9 +30,9 @@ import { VibeRetryableError, type RunOutcome, type RunRequest } from "./sessions
 
 export const PROVIDER_ID = CATALOG_PROVIDER_ID
 /** Set by the `model.request` hook in plugin.ts. */
-export const KIND_HEADER = "x-opencode-with-vibe-kind"
+export const KIND_HEADER = "x-opencode-vibe-acp-kind"
 /** Set by the `model.request` hook in plugin.ts when an OpenCode agent is active. */
-export const AGENT_HEADER = "x-opencode-with-vibe-agent"
+export const AGENT_HEADER = "x-opencode-vibe-acp-agent"
 /** Set by OpenCode itself on every request. */
 export const SESSION_HEADER = "x-opencode-session-id"
 

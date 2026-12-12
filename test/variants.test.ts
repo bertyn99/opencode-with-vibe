@@ -235,7 +235,7 @@ describe("applying the level to the vibe conversation", () => {
     await run(
       model("mistral-large-4-0"),
       [user("script:config")],
-      { "x-opencode-with-vibe-kind": "title", "x-opencode-session-id": "ses_1" },
+      { "x-opencode-vibe-acp-kind": "title", "x-opencode-session-id": "ses_1" },
       undefined,
       variant("low"),
     )
@@ -396,7 +396,7 @@ describe("catalog discovery (no prompts)", () => {
     const env = fakeEnv()
     let triggered = 0
     const { model } = setup(env, memoryStore(), { onChatSession: () => void triggered++ })
-    await run(model(), [user("title please")], { "x-opencode-with-vibe-kind": "title", "x-opencode-session-id": "ses_1" })
+    await run(model(), [user("title please")], { "x-opencode-vibe-acp-kind": "title", "x-opencode-session-id": "ses_1" })
     expect(triggered).toBe(0)
     await run(model(), [user("hello")])
     expect(triggered).toBe(1)

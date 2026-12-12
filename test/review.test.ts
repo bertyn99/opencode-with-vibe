@@ -370,7 +370,7 @@ describe("M7: model catalog refresh", () => {
         throw new Error("boom")
       },
     })
-    await run(model(), [user("a title please")], { "x-opencode-with-vibe-kind": "title", "x-opencode-session-id": "ses_1" })
+    await run(model(), [user("a title please")], { "x-opencode-vibe-acp-kind": "title", "x-opencode-session-id": "ses_1" })
     expect(seen).toEqual([])
     const chat = await run(model(), [user("hello")])
     expect(seen).toEqual(["chat"])

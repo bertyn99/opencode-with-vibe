@@ -21,7 +21,7 @@ export interface Runtime {
 }
 
 // `Symbol.for` plus `globalThis` so the registry survives the plugin's modules being re-imported on hot reload.
-const REGISTRY = Symbol.for("opencode-with-vibe.runtimes.v1")
+const REGISTRY = Symbol.for("@yggdraz/opencode-vibe-acp.runtimes.v1")
 
 function registry(): Map<string, Runtime> {
   const holder = globalThis as unknown as { [REGISTRY]?: Map<string, Runtime> }

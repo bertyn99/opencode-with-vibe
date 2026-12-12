@@ -23,7 +23,7 @@ import type { SessionRecord } from "./sync/decide"
 
 type VibePlugin = Plugin.Plugin
 
-export const PLUGIN_ID = "opencode-with-vibe"
+export const PLUGIN_ID = "@yggdraz/opencode-vibe-acp"
 
 const CATALOG_KEY = "catalog.v2"
 
@@ -89,7 +89,7 @@ export interface VibeOptions {
    * temp dir (volatile entries excluded) so the probe sees the full model list without mutating the real config.
    */
   probeHome?: string
-  /** Log ACP traffic, extension notifications and internal decisions to stderr (prefixed `[opencode-with-vibe]`). */
+  /** Log ACP traffic, extension notifications and internal decisions to stderr (prefixed `[@yggdraz/opencode-vibe-acp]`). */
   debug?: boolean
   /** Enable ACP `elicitation/create` -> OpenCode `session.form` bridge (`ask_user_question`). Default: true. */
   elicitation?: boolean
@@ -203,7 +203,7 @@ export function createPlugin(dependencies: PluginDependencies = {}): VibePlugin 
       const command = resolveVibeAcpCommand(options.command)
       const debug = options.debug
         ? (message: string, data?: unknown) =>
-            console.error(`[opencode-with-vibe] ${message}`, data === undefined ? "" : (JSON.stringify(data)?.slice(0, 300) ?? ""))
+            console.error(`[@yggdraz/opencode-vibe-acp] ${message}`, data === undefined ? "" : (JSON.stringify(data)?.slice(0, 300) ?? ""))
         : undefined
 
       // Hand OpenCode's MCP servers (remote HTTP and local stdio) to vibe-acp in ACP wire format — accepted

@@ -261,7 +261,7 @@ export class AcpClient {
         this.send<InitializeResponse>("initialize", {
           protocolVersion: 1,
           clientCapabilities: (this.options.clientCapabilities ?? {}) as JsonObject,
-          clientInfo: { name: "opencode-with-vibe", version: PLUGIN_VERSION },
+          clientInfo: { name: "@yggdraz/opencode-vibe-acp", version: PLUGIN_VERSION },
         }),
         failed,
         timeout,

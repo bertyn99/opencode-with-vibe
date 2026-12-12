@@ -1,15 +1,18 @@
 {
-  "name": "opencode-with-vibe",
+  "name": "@yggdraz/opencode-vibe-acp",
   "author": "Toil",
-  "homepage": "https://github.com/ilyhalight/opencode-with-vibe",
+  "homepage": "https://github.com/bertyn99/opencode-vibe-acp",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/ilyhalight/opencode-with-vibe.git"
+    "url": "git+https://github.com/bertyn99/opencode-vibe-acp.git"
   },
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "OpenCode plugin to use your Mistral Vibe subscription over the official vibe ACP",
   "type": "module",
   "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "test": "bun test",
     "typecheck": "tsc --noEmit",
